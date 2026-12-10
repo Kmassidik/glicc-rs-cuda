@@ -2193,8 +2193,33 @@ static void glicc_engine_reset_state(GliccEngine* E) {
     E->cached_len = 0;
 }
 
-static void glicc_kv_ensure_pages(GliccEngine* E, int needed_pos) {
-    if (needed_pos < 0) return;
+static cudaError_t glicc_kv_alloc_page(int dev, size_t pb, KvQ8Head** out_dev_ptr, int page, int layer) {
+    cudaSetDevice(dev);
+    size_t free_mem = 0, total_mem = 0;
+    cudaMemGetInfo(&free_mem, &total_mem);
+    if (free_mem > (64ULL << 20)) {
+        cudaError_t e = cudaMalloc(out_dev_ptr, pb);
+        if (e == cudaSuccess) return cudaSuccess;
+        cudaGetLastError(); // clear sticky cudaErrorMemoryAllocation
+    }
+    void* host_ptr = nullptr;
+    cudaError_t e = cudaHostAlloc(&host_ptr, pb, cudaHostAllocMapped | cudaHostAllocPortable);
+    if (e != cudaSuccess) return e;
+    void* dev_ptr = nullptr;
+    e = cudaHostGetDevicePointer(&dev_ptr, host_ptr, 0);
+    if (e != cudaSuccess) { cudaFreeHost(host_ptr); return e; }
+    *out_dev_ptr = (KvQ8Head*)dev_ptr;
+    static int spill_logged = 0;
+    if (spill_logged < 8 || (page % 32 == 0 && (layer == 31 || layer == 40))) {
+        fprintf(stderr, "[KV-SPILL] page=%d layer=%d dev=%d -> pinned host RAM\n", page, layer, dev);
+        fflush(stderr);
+        spill_logged++;
+    }
+    return cudaSuccess;
+}
+
+static int glicc_kv_ensure_pages(GliccEngine* E, int needed_pos) {
+    if (needed_pos < 0) return 0;
     int need = (needed_pos / KV_PAGE_SIZE) + 1;
     if (need > KV_MAX_PAGES) need = KV_MAX_PAGES;
     if (need > E->kv_alloc_pages) {
@@ -2202,26 +2227,39 @@ static void glicc_kv_ensure_pages(GliccEngine* E, int needed_pos) {
         for (int p = E->kv_alloc_pages; p < need; p++) {
             for (int l = 0; l < E->n_layers; l++) {
                 if (!E->layers[l].is_full_attn) continue;
+                cudaError_t ek = glicc_kv_alloc_page(E->layers[l].dev, pb, &E->h_k_pages[l][p], p, l);
+                cudaError_t ev = glicc_kv_alloc_page(E->layers[l].dev, pb, &E->h_v_pages[l][p], p, l);
+                if (ek != cudaSuccess || ev != cudaSuccess) {
+                    fprintf(stderr, "[KV-OOM] page=%d layer=%d dev=%d ek=%s ev=%s\n",
+                            p, l, E->layers[l].dev, cudaGetErrorString(ek), cudaGetErrorString(ev));
+                    fflush(stderr);
+                    return -1;
+                }
                 cudaSetDevice(E->layers[l].dev);
-                cudaMalloc(&E->h_k_pages[l][p], pb);
-                cudaMalloc(&E->h_v_pages[l][p], pb);
                 cudaMemcpy(&E->d_k_pages[l][p], &E->h_k_pages[l][p], sizeof(KvQ8Head*), cudaMemcpyHostToDevice);
                 cudaMemcpy(&E->d_v_pages[l][p], &E->h_v_pages[l][p], sizeof(KvQ8Head*), cudaMemcpyHostToDevice);
             }
+            E->kv_alloc_pages = p + 1;
         }
-        E->kv_alloc_pages = need;
     }
     if (E->has_mtp && need > E->mtp_kv_alloc_pages) {
-        cudaSetDevice(2);
         size_t pb = (size_t)KV_PAGE_SIZE * 2 * sizeof(KvQ8Head);
         for (int p = E->mtp_kv_alloc_pages; p < need; p++) {
-            cudaMalloc(&E->h_mtp_k_pages[p], pb);
-            cudaMalloc(&E->h_mtp_v_pages[p], pb);
+            cudaError_t ek = glicc_kv_alloc_page(2, pb, &E->h_mtp_k_pages[p], p, 40);
+            cudaError_t ev = glicc_kv_alloc_page(2, pb, &E->h_mtp_v_pages[p], p, 40);
+            if (ek != cudaSuccess || ev != cudaSuccess) {
+                fprintf(stderr, "[KV-OOM-MTP] page=%d ek=%s ev=%s\n",
+                        p, cudaGetErrorString(ek), cudaGetErrorString(ev));
+                fflush(stderr);
+                return -1;
+            }
+            cudaSetDevice(2);
             cudaMemcpy(&E->d_mtp_k_pages[p], &E->h_mtp_k_pages[p], sizeof(KvQ8Head*), cudaMemcpyHostToDevice);
             cudaMemcpy(&E->d_mtp_v_pages[p], &E->h_mtp_v_pages[p], sizeof(KvQ8Head*), cudaMemcpyHostToDevice);
+            E->mtp_kv_alloc_pages = p + 1;
         }
-        E->mtp_kv_alloc_pages = need;
     }
+    return 0;
 }
 
 static void glicc_engine_capture_graphs(GliccEngine* E) {
@@ -3277,7 +3315,7 @@ extern "C" int glicc_engine_generate(GliccEngine* E,
     cudaMemsetAsync(E->d_recent64, 0xff, 128 * 4, E->st[2]);
     E->recent_pos = 0;
     if (n_prompt > E->max_ctx - 16) n_prompt = E->max_ctx - 16;
-    glicc_kv_ensure_pages(E, n_prompt + max_gen + 8);
+    if (glicc_kv_ensure_pages(E, n_prompt + 16) != 0) return -1;
 
     // Exact-prefix continuation check (saves 100% of prefill on multi-turn omp!)
     int start_pos = 0;
@@ -3350,6 +3388,7 @@ extern "C" int glicc_engine_generate(GliccEngine* E,
     for (int pos = start_pos; pos < total_steps; pos++) {
         if (pos == n_prompt) { clock_gettime(CLOCK_MONOTONIC, &ts0); gen_started = 1; }
         if (pos < n_prompt) cur_tok = prompt_tokens[pos];
+        if (glicc_kv_ensure_pages(E, pos + 4) != 0) break;
 
         // --- Native blk.40 MTP Speculative Decode (Draft 1 -> Batch-2 Verify -> Accept 2 or Rollback!) ---
         if (E->has_mtp && pos >= n_prompt && pos + 1 < total_steps) {

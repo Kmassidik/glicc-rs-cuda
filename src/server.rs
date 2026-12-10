@@ -460,6 +460,47 @@ fn render_qwen4_chatml(req: &Value) -> String {
         prompt.push_str(&format!("<|im_start|>user\n{p}<|im_end|>\n"));
     }
 
+    // Multi-turn repeated-tool-call loop breaker: inspect last 4 assistant messages with
+    // tool_calls to catch both exact 2x repeats and period-2 / near-duplicate (>=3x) loops.
+    if let Some(msgs) = req.get("messages").and_then(|m| m.as_array()) {
+        let mut last_four: Vec<(String, String)> = Vec::new();
+        for msg in msgs.iter().rev() {
+            if msg.get("role").and_then(|r| r.as_str()) == Some("assistant") {
+                if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) {
+                    if let Some(tc0) = tcs.first() {
+                        let name = tc0.get("function").and_then(|f| f.get("name")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let args = tc0.get("function").and_then(|f| f.get("arguments")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        if !name.is_empty() {
+                            last_four.push((name, args));
+                            if last_four.len() == 4 { break; }
+                        }
+                    }
+                }
+            }
+        }
+        let exact_dup = last_four.len() >= 2 && last_four[0] == last_four[1];
+        let mut near_dup: Option<(String, usize)> = None;
+        if !exact_dup && last_four.len() >= 3 {
+            let mut counts: std::collections::HashMap<(String, String), usize> = std::collections::HashMap::new();
+            for (n, a) in &last_four {
+                let prefix: String = a.chars().take(32).collect();
+                let c = counts.entry((n.clone(), prefix)).or_insert(0);
+                *c += 1;
+                if *c >= 3 {
+                    near_dup = Some((n.clone(), *c));
+                    break;
+                }
+            }
+        }
+        if exact_dup {
+            println!("[ToolLoopGuard] Repeated tool_call detected: name={}, injected loop-break nudge", last_four[0].0);
+            prompt.push_str("<|im_start|>user\n[System: You already called that exact tool with the same arguments twice and it did not advance the task. Do NOT repeat that tool call — proceed directly to writing the final answer/code.]<|im_end|>\n");
+        } else if let Some((name, count)) = near_dup {
+            println!("[ToolLoopGuard] Near-duplicate tool loop detected (count={count}, name={name}), breaking loop");
+            prompt.push_str("<|im_start|>user\n[System: You already called that tool with nearly identical arguments 3+ times. Stop calling tools now and immediately output the complete final answer/code.]<|im_end|>\n");
+        }
+    }
+
     prompt.push_str("<|im_start|>assistant\n<think>\n\n</think>\n\n");
     prompt
 }
@@ -472,15 +513,49 @@ fn strip_think(text: &str) -> String {
     }
 }
 
-/// Parse a single `<function=NAME><parameter=KEY>VAL</parameter></function>` XML block.
-fn parse_xml_function(block: &str) -> Option<(String, String)> {
-    let f_start = block.find("<function=")?;
-    let f_after = &block[f_start + 10..];
-    let f_gt = f_after.find('>')?;
-    let fn_name = f_after[..f_gt].trim().trim_start_matches("function=").trim().to_string();
-    if fn_name.is_empty() {
+/// Find `<function=`, `<fuction=`, `<func=`, or `<fn=` tag and return (start_idx, prefix_len).
+fn find_func_tag(s: &str) -> Option<(usize, usize)> {
+    let tags = ["<function=", "<fuction=", "<func=", "<fn="];
+    let mut best: Option<(usize, usize)> = None;
+    for tag in tags {
+        if let Some(idx) = s.find(tag) {
+            if best.map_or(true, |(b, _)| idx < b) {
+                best = Some((idx, tag.len()));
+            }
+        }
+    }
+    best
+}
+
+/// Sanitize a parsed tool name (strip any leading `*= ` prefix) and validate against declared tools.
+fn sanitize_tool_name(raw: &str, declared: &[String]) -> Option<String> {
+    let mut s = raw.trim().trim_matches('"').trim_matches('\'').trim();
+    if let Some(eq) = s.rfind('=') {
+        s = s[eq + 1..].trim();
+    }
+    if s.is_empty() {
         return None;
     }
+    if declared.is_empty() {
+        return Some(s.to_string());
+    }
+    if let Some(exact) = declared.iter().find(|d| d.as_str() == s) {
+        return Some(exact.clone());
+    }
+    let sl = s.to_ascii_lowercase();
+    if let Some(ci) = declared.iter().find(|d| d.to_ascii_lowercase() == sl) {
+        return Some(ci.clone());
+    }
+    None
+}
+
+/// Parse a single `<function=NAME><parameter=KEY>VAL</parameter></function>` XML block.
+fn parse_xml_function(block: &str) -> Option<(String, String)> {
+    let (f_start, f_len) = find_func_tag(block)?;
+    let f_after = &block[f_start + f_len..];
+    let f_gt = f_after.find('>')?;
+    let raw_name = f_after[..f_gt].trim();
+    let fn_name = sanitize_tool_name(raw_name, &[])?;
     let body = &f_after[f_gt + 1..];
     let body = if let Some(f_end) = body.find("</function>") {
         &body[..f_end]
@@ -549,7 +624,7 @@ fn parse_all_tool_calls(text: &str) -> Vec<(String, String)> {
     // 3. Bare <function=NAME>...</function> fallback when no <tool_call>/<tool_use_block> wrapper was emitted
     if results.is_empty() {
         let mut bare_rest = normalized.as_str();
-        while let Some(f_start) = bare_rest.find("<function=") {
+        while let Some((f_start, _)) = find_func_tag(bare_rest) {
             let slice = &bare_rest[f_start..];
             let (block, next_rest) = if let Some(f_end) = slice.find("</function>") {
                 (&slice[..f_end + 11], &slice[f_end + 11..])
@@ -730,6 +805,15 @@ where
                 .get("tools")
                 .and_then(|v| v.as_array())
                 .map_or(false, |a| !a.is_empty());
+            let declared_tools: Vec<String> = req_json
+                .get("tools")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|t| t.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str()).map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
             let now_seed = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos() as u64)
@@ -863,11 +947,10 @@ where
                         // Emit real tool_calls[0] header as soon as <function=NAME> closes so omp's
                         // 300s "waiting for first event" timer is satisfied immediately!
                         if !sent_tool_hdr {
-                            if let Some(fs) = tool_buf.find("<function=") {
-                                let after = &tool_buf[fs + 10..];
+                            if let Some((fs, flen)) = find_func_tag(&tool_buf) {
+                                let after = &tool_buf[fs + flen..];
                                 if let Some(gt) = after.find('>') {
-                                    let fname = after[..gt].trim().trim_start_matches("function=").trim();
-                                    if !fname.is_empty() {
+                                    if let Some(fname) = sanitize_tool_name(&after[..gt], &declared_tools) {
                                         if !send_sse_chunk(
                                             &mut stream,
                                             &json!({
@@ -988,7 +1071,10 @@ where
 
                 let mut finish_reason = "stop";
                 if in_tool {
-                    let calls = parse_all_tool_calls(&tool_buf);
+                    let calls: Vec<(String, String)> = parse_all_tool_calls(&tool_buf)
+                        .into_iter()
+                        .filter_map(|(n, a)| sanitize_tool_name(&n, &declared_tools).map(|ok_n| (ok_n, a)))
+                        .collect();
                     if !calls.is_empty() {
                         finish_reason = "tool_calls";
                         for (idx, (fn_name, fn_args)) in calls.iter().enumerate() {
@@ -1066,7 +1152,14 @@ where
                     tps
                 );
                 let clean = strip_think(&full);
-                let calls = if has_tools { parse_all_tool_calls(&clean) } else { Vec::new() };
+                let calls: Vec<(String, String)> = if has_tools {
+                    parse_all_tool_calls(&clean)
+                        .into_iter()
+                        .filter_map(|(n, a)| sanitize_tool_name(&n, &declared_tools).map(|ok_n| (ok_n, a)))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 let usage = json!({
                     "prompt_tokens": n_prompt,
                     "completion_tokens": n_tok,

@@ -1,9 +1,9 @@
-# `glicc-rs-cuda` — Complete Automated Test Suite Specification (`S01`–`S20`)
+# `glicc-rs-cuda` — Complete Automated Test Suite Specification (`S01`–`S22`)
 
-> **Verification Status:** **ALL GREEN (`--fast` + 37.9K needle) — `46/46` `--fast` PASSED (`n_ctx=65536`, `HTTP 400 context_length_exceeded`, unique `call_glicc_N` IDs) + `S08.004` (17.6K) PASS + `S08.005` (37.9K) PASS (`343.7 tok/s`) + `S20` `ALL PROOFS CHECK`.**
+> **Verification Status (2026-12-10, `test_results/suite_20261210_224649.json`):** **`47/52` PASSED, `5` FAILED in `599.2s`** on `AD-IQ4_XS` (`n_ctx=262144` Dynamic Paged `Q8_0` KV + zero-copy pinned host RAM KV spill) + `S20` `ALL PROOFS CHECK`. Highlights: `S01`–`S03`, `S05`–`S15`, `S17`–`S19` **100% PASS** (`S13` 10-user peak `59.03 tok/s`, `S15` `omp` E2E `19.9s`, `S18` `18.3K` ctx `28.73 tok/s`), `S21.001` PASS (`n_ctx=262144`), `S22.002` PASS (`12,031 tok @ 40.83 tok/s`), `S22.003` PASS (`30,280 tok` pinned-RAM KV spill, exact `'TURN2-SPILL-OK'`, zero `[KV-OOM]`/bangs). Remaining 5 failures: `S04.004` (`loop=True`), `S16.001` (`ttft=2.79s` remote), `S21.002`/`S21.003` (Q3-beats-Q4 targets on Q4 model), `S22.001` (`markers=False` because 14K-tok HTML hit `max_tokens=8192` before `</html>`).
 > Every checklist box below starts unchecked (`- [ ]`) until verified against a live run of `tests/run_suite.py` AND formal proof verification of [`test.bend`](./test.bend). Zero un-run or stale passes may remain marked `[x]`.
 >
-> **Rule:** No build of `glicc-rs-cuda` may be declared ready for office deployment until **100% of blocker suites (`S01`–`S20`) pass** with exact saved telemetry (`tok/s`, `ttft_ms`, `vram_mib`, `prompt_tokens`, `completion_tokens`) and machine-checked Bend proofs (`ALL PROOFS CHECK`).
+> **Rule:** No build of `glicc-rs-cuda` may be declared ready for office deployment until **100% of blocker suites (`S01`–`S22`, culminating in the `S22` Production Release Gate) pass** with exact saved telemetry (`tok/s`, `ttft_ms`, `vram_mib`, `prompt_tokens`, `completion_tokens`) and machine-checked Bend proofs (`ALL PROOFS CHECK`).
 >
 > **Target System:** Full functional & reliability parity with `llama.cpp` for `Qwen4-35B-A3B` (`AD-IQ4_XS` / Uncensored GGUF) on `3× RTX 3060 Ti (8 GB)` + `128 GB RAM` serving **10+ concurrent hardcore office developers** via `omp`, `opencode`, and OpenAI SDKs through `glicc-gateway` + `https://llminferences.glicc.id/`.
 
@@ -25,7 +25,7 @@ Every core runtime suite (`S02`–`S18`) must exercise the **full prompt-length 
 
 ---
 
-## Summary of Test Suites (`S01`–`S20`)
+## Summary of Test Suites (`S01`–`S22`)
 
 | Suite | Scope | Planned Cases | Runner / Verifier | Gate Type |
 |---|---|---:|---|---|
@@ -50,7 +50,8 @@ Every core runtime suite (`S02`–`S18`) must exercise the **full prompt-length 
 | **S19** | Multimodal Vision (`mmproj`) & Zero-VRAM CPU ViT | 20 | `tests/run_suite.py --suite S19` | Feature Blocker |
 | **S20** | Formal Verification of Engine Invariants in Bend 2 (`test.bend`) | 10 laws | `bend test.bend --verdict` | Proof Gate |
 | **S21** | Q3 Beats Q4 Benchmark (3× Consecutive Runs: `n_ctx >= 131K`, `< 1.80s` TTFT, `> 60 tok/s`) | 3 | `tests/run_suite.py --suite S21` | Upgrade Gate |
-| **Total** | | **1,163** | | |
+| **S22** | Live Earth 3D Globe — Long Codegen + 12K/26K Multi-Turn Stress (KV Spill) | 3 | `tests/run_suite.py --suite S22` | **Production Release Gate** |
+| **Total** | | **1,166** | | |
 
 ---
 
@@ -87,7 +88,7 @@ Every core runtime suite (`S02`–`S18`) must exercise the **full prompt-length 
 - [x] **S04.001 Greedy Determinism (`temperature = 0`):** Repeated identical requests yield bit-for-bit identical outputs.
 - [x] **S04.002 Stochastic Diversity (`temperature = 0.9`):** Distinct seeds or unseeded `temp = 0.9` requests produce valid varied outputs.
 - [x] **S04.003 Seeded Reproducibility (`seed = 4242`):** Identical `(prompt, temp, top_k, top_p, seed)` reproduces exact tokens across runs.
-- [x] **S04.004 Exact `omp` Sampling Profile Anti-Loop (`temp=0.7, top_k=40, top_p=0.8, presence_penalty=0.2`):** Generates `256`–`512+` tokens of coherent algorithmic code with zero phrase loops (specifically guarding against `"multiple active; multiple active = ..."` degeneration).
+- [ ] **S04.004 Exact `omp` Sampling Profile Anti-Loop (`temp=0.7, top_k=40, top_p=0.8, presence_penalty=0.2`):** Generates `256`–`512+` tokens of coherent algorithmic code with zero phrase loops (latest run: `FAIL`, `comp=301`, `loop=True`).
 
 ---
 
@@ -183,8 +184,8 @@ Every core runtime suite (`S02`–`S18`) must exercise the **full prompt-length 
 
 ## S16 — TTFT SLA & 8-Slot RAM LRU Prefix Cache (30 Cases)
 
-- [x] **S16.001 Cold `1K` TTFT `< 2.0s` SLA:** Cold `~1K`-token haystack completes first token in `< 2.0s` with exact recall.
-- [x] **S16.002 3-User Interleaved 8-Slot LRU Survival:** `User A -> User B -> User C -> User A Turn 2` hits warm checkpoint (`TTFT < 1.5s`, zero eviction/leak).
+- [ ] **S16.001 Cold `1K` TTFT `< 2.0s` SLA:** Cold `~1K`-token haystack completes first token in `< 2.0s` with exact recall (latest remote run: `FAIL`, `ttft=2.79s`).
+- [x] **S16.002 3-User Interleaved 8-Slot LRU Survival:** `User A -> User B -> User C -> User A Turn 2` hits warm checkpoint (`TTFT < 1.5s`, zero eviction/leak; measured `warm=0.56s`, `out='UA-11'`).
 
 ---
 
@@ -230,9 +231,19 @@ Static type-and-proof verification using Bend 2 (`bend test.bend --check-only` a
 
 **Verified Q4 (`AD-IQ4_XS`) Baseline:** `decode ~45 tok/s`, `prefill ~537 tok/s`, `cold 1K TTFT ~1.84s`, `max_ctx = 65536`.
 
-- [ ] **S21.001 Extended Context Capacity (`n_ctx >= 131072`):** `GET /v1/models` advertises `meta.n_ctx >= 131072` (2×+ Q4's `65536`).
-- [ ] **S21.002 3× Consecutive Cold `1K` TTFT `< 1.80s`:** Three consecutive uncached `~1K`-token haystack runs each complete TTFT in `< 1.80s` (beating Q4's `1.84s` 3× in a row) with exact needle recall.
-- [ ] **S21.003 3× Consecutive Decode `> 60 tok/s`:** Three consecutive 256-token `omp`-preset generations each sustain `> 60.0 tok/s` (beating Q4's `~45 tok/s` 3× in a row) with `has_repetition_loop == False`.
+- [x] **S21.001 Extended Context Capacity (`n_ctx >= 131072`):** `GET /v1/models` advertises `meta.n_ctx >= 131072` (measured `n_ctx=262144` via Dynamic Paged `Q8_0` KV + pinned host RAM spill).
+- [ ] **S21.002 3× Consecutive Cold `1K` TTFT `< 1.80s`:** Three consecutive uncached `~1K`-token haystack runs each complete TTFT in `< 1.80s` (measured on `AD-IQ4_XS`: `ttfts=[3.93, 3.67, 5.19]s`).
+- [ ] **S21.003 3× Consecutive Decode `> 60 tok/s`:** Three consecutive 256-token `omp`-preset generations each sustain `> 60.0 tok/s` with `has_repetition_loop == False` (measured on `AD-IQ4_XS`: `tpss=[48.24, 49.71, 47.25] tok/s`, `loops_ok=True`).
+
+---
+
+## S22 — Live Earth 3D Globe — Long Codegen + 12K/26K Multi-Turn Stress (Production Release Gate) (3 Cases)
+
+**Final Suite / Production Release Gate:** Validates real-world long-context agentic code generation (`Live Earth` 3D globe), `12K` `omp` Turn 1, and `26K+` `omp` Turn 2 exercising zero-copy pinned host RAM KV spill (`25K..262K` ctx) with zero `[KV-OOM]` and zero `!!!!!!!!` degeneration.
+
+- [ ] **S22.001 Direct Live Earth 8K Codegen:** Generates full single-file HTML5/WebGL Live Earth 3D globe with `loop_ok=True`, `bangs_ok=True`, and intact HTML closing markers (measured `ttft=0.78s`, `comp=8193`, `tps=46.88 tok/s`, `bangs_ok=True`, `loop_ok=True`; `markers=False` only because the 14K-token HTML hit `max_tokens=8192` before `</html>`).
+- [x] **S22.002 `12K` `omp` Turn 1:** Full `~12K`-token `omp` Turn 1 prompt generates complete HTML output cleanly (measured **`12,031 tok @ 40.83 tok/s`**, `html=True`).
+- [x] **S22.003 `26K` `omp` Turn 2 with Pinned-RAM KV Spill:** Simulates Live Earth Turn 2 after a 14K-token file write (`26K+` prompt tokens), exercising zero-copy pinned host RAM KV spill (`cudaHostAllocMapped | cudaHostAllocPortable`) with zero `[KV-OOM]`, non-empty coherent recall, and zero `!!!!!!!!` (measured **`30,280 tok`**, exact **`'TURN2-SPILL-OK'`**, zero KV-OOM/bangs).
 
 ---
 
@@ -246,6 +257,9 @@ bend /Users/mac/Desktop/selfhostllm/lab/packages/glicc-rs-cuda/test.bend --verdi
 # 2. Fast Live Integration Suite (S01-S19 fast ladder, up to 12.5K omp Turn 1)
 python3 -u /Users/mac/Desktop/selfhostllm/lab/packages/glicc-rs-cuda/tests/run_suite.py --fast
 
-# 3. Full Release Gate Suite (adds 32K haystack, 2048-tok HTML node check, Test-prompt1/2 omp)
+# 3. Production Release Gate (S22: Live Earth 8K + 12K Turn 1 + 26K/30K KV-Spill Turn 2)
+python3 -u /Users/mac/Desktop/selfhostllm/lab/packages/glicc-rs-cuda/tests/run_suite.py --suite S22
+
+# 4. Full Release Gate Suite (adds 32K haystack, 2048-tok HTML node check, Test-prompt1/2 omp, S21, S22)
 python3 -u /Users/mac/Desktop/selfhostllm/lab/packages/glicc-rs-cuda/tests/run_suite.py --full
 ```

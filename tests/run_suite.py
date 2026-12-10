@@ -602,6 +602,108 @@ def run_s21():
     record("S21", "S21.003", "3x consecutive decode > 60 tok/s (beats Q4 ~45 tok/s)", loops_ok and all(t > 60.0 for t in tpss), f"tpss={tpss} tok/s loops_ok={loops_ok}")
 
 
+# --- S22: Live Earth 3D Globe (Long Codegen + 10K-Context Stress) ---
+LIVE_EARTH_PROMPT = (
+    'Build a single, self-contained HTML file (index.html) for an interactive 3D "Live Earth" globe '
+    "using Three.js (CDN: three@0.160.0) that displays real-time global data:\n"
+    "1. Interactive 3D Earth globe with atmospheric glow, day/night terminator, and smooth OrbitControls.\n"
+    "2. Live earthquake markers fetched from https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/all_day.geojson\n"
+    "3. Live International Space Station (ISS) tracker fetched from https://api.wheretheiss.at/v1/satellites/25544\n"
+    "4. Clickable country info panel using https://restcountries.com/v3.1/all\n"
+    "5. Clean HUD overlay with live counters and layer toggles.\n"
+    "Output ONLY the complete HTML file starting with <!DOCTYPE html> and ending with </html>."
+)
+
+
+def run_s22():
+    print("\n=== S22: Live Earth 3D Globe (Long Codegen + 10K-Context Stress) ===")
+    # S22.001: Direct Live Earth long codegen (max_tokens=8192, temp=0.2)
+    r1 = call_sse(
+        DIRECT_URL,
+        {
+            "model": "qwen4-35b-a3b",
+            "messages": [{"role": "user", "content": LIVE_EARTH_PROMPT}],
+            "max_tokens": 8192,
+            "temperature": 0.2,
+        },
+        timeout=600,
+    )
+    t1 = r1["text"]
+    comp1 = (r1["usage"] or {}).get("completion_tokens", 0)
+    tps1 = round((r1["timings"] or {}).get("predicted_per_second", 0.0), 2)
+    low1 = t1.lower()
+    has_markers = all(
+        m in low1
+        for m in ("<!doctype html>", "three@0.160", "earthquake.usgs.gov", "wheretheiss.at", "restcountries.com", "</html>")
+    )
+    no_bangs1 = "!!!!!!!!" not in t1
+    no_loop1 = not has_repetition_loop(t1)
+    ok1 = has_markers and no_bangs1 and no_loop1 and 0 < tps1 < 200 and comp1 >= 300
+    record(
+        "S22",
+        "S22.001",
+        "Direct Live Earth 3D Globe (max_tokens=8192)",
+        ok1,
+        f"ttft={r1['ttft']:.2f}s total={r1['total']:.1f}s comp={comp1} tps={tps1} markers={has_markers} bangs_ok={no_bangs1} loop_ok={no_loop1}",
+    )
+
+    # S22.002: Live Earth with ~10,500-token omp-style system prefix (max_tokens=1024)
+    sys_10k = make_code_haystack(380, "OMP-SYS-10K", depth="middle", prefix="omp10k")
+    r2 = call_sse(
+        DIRECT_URL,
+        {
+            "model": "qwen4-35b-a3b",
+            "messages": [
+                {"role": "system", "content": sys_10k},
+                {"role": "user", "content": LIVE_EARTH_PROMPT},
+            ],
+            "max_tokens": 1024,
+            "temperature": 0.2,
+        },
+        timeout=600,
+    )
+    t2 = r2["text"]
+    ptok2 = (r2["usage"] or {}).get("prompt_tokens", 0)
+    comp2 = (r2["usage"] or {}).get("completion_tokens", 0)
+    tps2 = round((r2["timings"] or {}).get("predicted_per_second", 0.0), 2)
+    no_bangs2 = "!!!!!!!!" not in t2
+    has_html2 = "<!doctype html>" in t2.lower() or "<html" in t2.lower()
+    ok2 = ptok2 >= 9500 and no_bangs2 and has_html2 and 0 < tps2 < 200 and comp2 >= 100
+    record(
+        "S22",
+        "S22.002",
+        "Live Earth + ~10.5K omp system prefix (max_tokens=1024)",
+        ok2,
+        f"ptok={ptok2} ttft={r2['ttft']:.2f}s comp={comp2} tps={tps2} html={has_html2} bangs_ok={no_bangs2}",
+    )
+
+    # S22.003: 26,000-token Turn 2 stress test (simulating Live Earth Turn 2 after 14K file write; tests pinned-RAM KV spill)
+    turn2_26k = make_code_haystack(900, "TURN2-SPILL-OK", depth="end", prefix="t2_26k")
+    r3 = call_sse(
+        DIRECT_URL,
+        {
+            "model": "qwen4-35b-a3b",
+            "messages": [{"role": "user", "content": turn2_26k}],
+            "max_tokens": 32,
+            "temperature": 0.0,
+        },
+        timeout=600,
+    )
+    t3 = r3["text"]
+    ptok3 = (r3["usage"] or {}).get("prompt_tokens", 0)
+    comp3 = (r3["usage"] or {}).get("completion_tokens", 0)
+    tps3 = round((r3["timings"] or {}).get("predicted_per_second", 0.0), 2)
+    no_bangs3 = "!!!!!!!!" not in t3
+    ok3 = ptok3 >= 25000 and comp3 >= 3 and "TURN2-SPILL-OK" in t3 and no_bangs3 and 0 < tps3 < 200
+    record(
+        "S22",
+        "S22.003",
+        "26K-token Turn 2 KV-spill stress (zero KV-OOM + exact recall)",
+        ok3,
+        f"ptok={ptok3} ttft={r3['ttft']:.2f}s comp={comp3} tps={tps3} out={repr(t3.strip()[:40])} bangs_ok={no_bangs3}",
+    )
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--fast", action="store_true", help="Run S01-S19 fast coverage (skips 900s omp game builds)")
@@ -614,7 +716,7 @@ def main():
         "S06": run_s06, "S07": run_s07, "S08": lambda: run_s08(args.fast), "S09": lambda: run_s09(args.fast),
         "S10": run_s10, "S11": run_s11, "S12": run_s12, "S13": run_s13, "S14": run_s14,
         "S15": lambda: run_s15(args.fast), "S16": run_s16, "S17": run_s17, "S18": run_s18, "S19": run_s19,
-        "S21": run_s21,
+        "S21": run_s21, "S22": run_s22,
     }
     to_run = [args.suite.upper()] if args.suite else list(suites.keys())
     t0 = time.time()
