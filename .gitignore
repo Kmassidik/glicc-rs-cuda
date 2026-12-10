@@ -1,0 +1,10 @@
+/target/
+*.gguf
+*.bin
+*.a
+*.o
+*.so
+__pycache__/
+*.pyc
+.DS_Store
+test_results/*.json
