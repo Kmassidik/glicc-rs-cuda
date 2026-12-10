@@ -1106,11 +1106,60 @@ __global__ void q8_0_gemm_batch16_sm86_kernel(const block_q8_0* __restrict__ W,
     }
 }
 
+__global__ void __launch_bounds__(128)
+q8_0_gemm_batch2_sm86_kernel(const block_q8_0* __restrict__ W,
+                             const int32_t* __restrict__ x_q8_batch,
+                             const float* __restrict__ x_scales_batch,
+                             float* __restrict__ y_batch,
+                             int rows, int nb_per_row) {
+    int lane = threadIdx.x & 31;
+    int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (row >= rows) return;
+
+    const block_q8_0* r = W + (size_t)row * nb_per_row;
+    int xq_stride = nb_per_row * 8;
+    const int32_t* xq0_base = x_q8_batch;
+    const int32_t* xq1_base = x_q8_batch + xq_stride;
+    const float* xs0_base = x_scales_batch;
+    const float* xs1_base = x_scales_batch + nb_per_row;
+
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (int b = lane; b < nb_per_row; b += 32) {
+        const block_q8_0* blk = r + b;
+        float wd = __half2float(*reinterpret_cast<const __half*>(&blk->d));
+        const uint16_t* w16 = reinterpret_cast<const uint16_t*>(blk->qs);
+        int32_t isum0 = 0, isum1 = 0;
+        const int32_t* xq0 = xq0_base + b * 8;
+        const int32_t* xq1 = xq1_base + b * 8;
+        #pragma unroll
+        for (int i = 0; i < 8; i++) {
+            int32_t wv = (int32_t)((uint32_t)w16[2*i] | ((uint32_t)w16[2*i + 1] << 16));
+            isum0 = __dp4a(wv, xq0[i], isum0);
+            isum1 = __dp4a(wv, xq1[i], isum1);
+        }
+        acc0 += wd * xs0_base[b] * (float)isum0;
+        acc1 += wd * xs1_base[b] * (float)isum1;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc0 += __shfl_down_sync(0xffffffff, acc0, off);
+        acc1 += __shfl_down_sync(0xffffffff, acc1, off);
+    }
+    if (lane == 0) {
+        y_batch[row] = acc0;
+        y_batch[(size_t)rows + row] = acc1;
+    }
+}
+
 extern "C" void q8_0_gemm_batch_stream(const void* W, const int32_t* xq_batch, const float* xs_batch,
                                        float* y_batch, int rows, int cols, int B, cudaStream_t st) {
     int nb = cols / 32;
     int blocks = (rows + 3) / 4;
-    q8_0_gemm_batch16_sm86_kernel<<<blocks, 128, 0, st>>>((const block_q8_0*)W, xq_batch, xs_batch, y_batch, rows, nb, B);
+    if (B == 2) {
+        q8_0_gemm_batch2_sm86_kernel<<<blocks, 128, 0, st>>>((const block_q8_0*)W, xq_batch, xs_batch, y_batch, rows, nb);
+    } else {
+        q8_0_gemm_batch16_sm86_kernel<<<blocks, 128, 0, st>>>((const block_q8_0*)W, xq_batch, xs_batch, y_batch, rows, nb, B);
+    }
 }
 
 
@@ -1124,6 +1173,18 @@ iq4xs_gemv_sm86_v6_top8_batch(const block_iq4_xs* __restrict__ W_base,
     int tk = blockIdx.y; // 0 .. 8*B - 1
     int t  = tk >> 3;
     int e  = d_exp_idx_b[tk];
+    int match_tk = -1;
+    if (gridDim.y == 16) {
+        if (tk >= 8) {
+            for (int j = 0; j < 8; ++j) {
+                if (d_exp_idx_b[j] == e) return; // handled in single pass by token 0's CTA j
+            }
+        } else {
+            for (int j = 8; j < 16; ++j) {
+                if (d_exp_idx_b[j] == e) { match_tk = j; break; }
+            }
+        }
+    }
     const block_iq4_xs* W = W_base + (size_t)e * (size_t)rows * (size_t)nb_per_row;
     int x_idx = x_per_tk ? tk : t;
     const int32_t* x_q8 = x_q8_base + (size_t)x_idx * (size_t)nb_per_row * 64;
@@ -1135,8 +1196,17 @@ iq4xs_gemv_sm86_v6_top8_batch(const block_iq4_xs* __restrict__ W_base,
     int xs_floats = nb_per_row * 8;
     int32_t* s_xq = smem;
     float*   s_xs = reinterpret_cast<float*>(smem + xq_words);
+    int32_t* s_xq1 = smem + xq_words + xs_floats;
+    float*   s_xs1 = reinterpret_cast<float*>(s_xq1 + xq_words);
     for (int i = threadIdx.x; i < xq_words; i += blockDim.x) s_xq[i] = x_q8[i];
     for (int i = threadIdx.x; i < xs_floats; i += blockDim.x) s_xs[i] = x_scales[i];
+    if (match_tk >= 0) {
+        int x_idx1 = x_per_tk ? match_tk : (match_tk >> 3);
+        const int32_t* x_q8_1 = x_q8_base + (size_t)x_idx1 * (size_t)nb_per_row * 64;
+        const float* x_scales_1 = x_scales_base + (size_t)x_idx1 * (size_t)nb_per_row * 8;
+        for (int i = threadIdx.x; i < xq_words; i += blockDim.x) s_xq1[i] = x_q8_1[i];
+        for (int i = threadIdx.x; i < xs_floats; i += blockDim.x) s_xs1[i] = x_scales_1[i];
+    }
     __shared__ int8_t s_lut[16];
     if (threadIdx.x < 16) {
         const int8_t init_lut[16] = {-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
@@ -1150,6 +1220,7 @@ iq4xs_gemv_sm86_v6_top8_batch(const block_iq4_xs* __restrict__ W_base,
     if (base_row >= rows) return;
 
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     const int n_iter = (nb_per_row + 31) >> 5;
     for (int it = 0; it < n_iter; it++) {
         int b_raw = it * 32 + lane;
@@ -1163,15 +1234,16 @@ iq4xs_gemv_sm86_v6_top8_batch(const block_iq4_xs* __restrict__ W_base,
                 uint16_t sh = blk->scales_h;
                 const uint8_t* sl = blk->scales_l;
                 const uint2* qs2 = reinterpret_cast<const uint2*>(blk->qs);
-                float row_sum = 0.0f;
+                float row_sum = 0.0f, row_sum1 = 0.0f;
                 #pragma unroll
                 for (int ib = 0; ib < 8; ib++) {
                     int ls = ((sl[ib >> 1] >> ((ib & 1) * 4)) & 0x0f) | (((sh >> (2 * ib)) & 0x03) << 4);
-                    float dl = d_super * (float)(ls - 32) * s_xs[b_safe * 8 + ib];
+                    float dw = d_super * (float)(ls - 32);
                     uint2 q01 = qs2[ib * 2 + 0];
                     uint2 q23 = qs2[ib * 2 + 1];
                     const int32_t* xq = s_xq + b_safe * 64 + ib * 8;
-                    int32_t isum = 0;
+                    const int32_t* xq1 = s_xq1 + b_safe * 64 + ib * 8;
+                    int32_t isum = 0, isum1 = 0;
                     uint32_t words[4] = { q01.x, q01.y, q23.x, q23.y };
                     #pragma unroll
                     for (int w = 0; w < 4; w++) {
@@ -1186,10 +1258,18 @@ iq4xs_gemv_sm86_v6_top8_batch(const block_iq4_xs* __restrict__ W_base,
                                    | ((int32_t)(uint8_t)s_lut[(qv >> 28) & 0x0f] << 24);
                         isum = __dp4a(lo, xq[w], isum);
                         isum = __dp4a(hi, xq[w + 4], isum);
+                        if (match_tk >= 0) {
+                            isum1 = __dp4a(lo, xq1[w], isum1);
+                            isum1 = __dp4a(hi, xq1[w + 4], isum1);
+                        }
                     }
-                    row_sum += dl * (float)isum;
+                    row_sum += dw * s_xs[b_safe * 8 + ib] * (float)isum;
+                    if (match_tk >= 0) row_sum1 += dw * s_xs1[b_safe * 8 + ib] * (float)isum1;
                 }
-                if (b_raw < nb_per_row) acc[r] += row_sum;
+                if (b_raw < nb_per_row) {
+                    acc[r] += row_sum;
+                    if (match_tk >= 0) acc1[r] += row_sum1;
+                }
             }
         }
     }
@@ -1198,6 +1278,11 @@ iq4xs_gemv_sm86_v6_top8_batch(const block_iq4_xs* __restrict__ W_base,
         float v = acc[r];
         for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffff, v, off);
         if (lane == 0 && (base_row + r) < rows) y[base_row + r] = v;
+        if (match_tk >= 0) {
+            float v1 = acc1[r];
+            for (int off = 16; off > 0; off >>= 1) v1 += __shfl_down_sync(0xffffffff, v1, off);
+            if (lane == 0 && (base_row + r) < rows) y_base[(size_t)match_tk * rows + base_row + r] = v1;
+        }
     }
 }
 
@@ -1274,7 +1359,7 @@ extern "C" void iq4xs_gemv_v6_top8_batch_stream(const void* W_base, const int32_
         return;
     }
     int nb = cols / 256;
-    size_t smem = (size_t)cols + (size_t)(cols / 32) * sizeof(float);
+    size_t smem = ((size_t)cols + (size_t)(cols / 32) * sizeof(float)) * (B == 2 ? 2 : 1);
     dim3 grid((rows + 15) / 16, 8 * B);
     iq4xs_gemv_sm86_v6_top8_batch<<<grid, 128, smem, st>>>((const block_iq4_xs*)W_base, d_exp_idx_b, xq, xs, y, rows, nb, x_per_tk);
 }
@@ -1420,8 +1505,15 @@ extern "C" void glicc_cublas_init(int dev) {
     }
 }
 
+extern "C" void q8_0_gemm_int8_tc_stream(int dev, const void* W_q8, const float* x_f32, float* y_f32,
+                                         int rows, int cols, int B, cudaStream_t st);
+
 extern "C" void q8_0_gemm_cublas_stream(int dev, const void* W_q8, const float* x_f32, float* y_f32,
                                         int rows, int cols, int B, cudaStream_t st) {
+    if (B >= 16 && (cols & 31) == 0) {
+        q8_0_gemm_int8_tc_stream(dev, W_q8, x_f32, y_f32, rows, cols, B, st);
+        return;
+    }
     if (!g_cublas[dev]) {
         glicc_cublas_init(dev);
     }

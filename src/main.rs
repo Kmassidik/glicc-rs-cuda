@@ -213,7 +213,7 @@ extern "C" fn rust_token_cb(tok_id: i32, user: *mut c_void) -> i32 {
 fn main() {
     println!("=== glicc-rs-cuda: PERSISTENT QWEN4-35B-A3B ENGINE ===");
     let path = std::env::var("GLICC_MODEL_PATH").unwrap_or_else(|_| {
-        "/root/Desktop/selfhostllm/models/gguf/qwen4-35b-a3b-atomic-iq3s/Qwen4-35B-A3B-Uncensored-AD-IQ3_S-00001-of-00002.gguf".to_string()
+        "/root/Desktop/selfhostllm/models/gguf/qwen4-35b-a3b-atomic-iq4xs/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf".to_string()
     });
     let t0 = std::time::Instant::now();
     let shard_paths = gguf::resolve_shard_paths(&path);
@@ -318,7 +318,7 @@ fn main() {
             g("output_hc_down.weight").ptr,
             g("output_hc_up.weight").ptr,
             g("output.weight").ptr,
-            131072,
+            262144,
             if g("output_hc_down.weight").ggml_type == 8 { 1 } else { 0 },
             g("token_embd.weight").ggml_type as i32,
             g("output.weight").ggml_type as i32,
@@ -357,7 +357,7 @@ fn main() {
         },
     };
     unsafe { glicc_engine_attach_mtp(engine, &mtp); }
-    println!("[ENGINE] Persistent 3-GPU GliccEngine ready (MAX_CTX=131072, GSQ-RCO-IQ3_S + Q8_0 KV + FlashDecoding + blk.40 MTP + Prefix Cache + ReasoningGuard)");
+    println!("[ENGINE] Persistent 3-GPU GliccEngine ready (MAX_CTX=262144, AD-IQ4_XS + Dynamic Paged Q8_0 KV + FlashDecoding + Fused MoE+HC + blk.40 MTP + Prefix Cache + ReasoningGuard)");
 
     struct SendPtr(*mut c_void);
     unsafe impl Send for SendPtr {}

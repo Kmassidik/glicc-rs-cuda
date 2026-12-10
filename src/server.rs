@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-const MAX_CTX: usize = 131072;
+const MAX_CTX: usize = 262144;
 static TOOL_CALL_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn next_tool_call_id() -> String {
@@ -689,7 +689,7 @@ where
                             "object": "model",
                             "owned_by": "glicc-rs-cuda",
                             "meta": {
-                                "ftype": "IQ3_S - 3.44 bpw",
+                                "ftype": "IQ4_XS - 4.25 bpw",
                                 "n_ctx": MAX_CTX,
                                 "size": 28700000000u64
                             },

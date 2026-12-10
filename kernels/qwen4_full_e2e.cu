@@ -32,6 +32,7 @@ extern "C" void moe_group_by_expert_stream(const int32_t* d_exp_idx_b, int B, in
 extern "C" void iq4xs_gemm_grouped_stream(const void* W_base, const int32_t* exp_count, const int32_t* exp_offset, const int32_t* sorted_tk, const int32_t* xq, const float* xs, float* y, int rows, int cols, int x_per_tk, cudaStream_t st);
 extern "C" void iq4xs_gemm_grouped_cublas_stream(int dev, const void* W_base, const int32_t* h_ecnt, const int32_t* h_eoff, const int32_t* d_sorted_tk, const float* x_f32_base, float* y_f32_base, int rows, int cols, int x_per_tk, cudaStream_t st);
 extern "C" void iq4xs_wmma_moe_grouped_stream(const void* W_base, const int32_t* exp_count, const int32_t* exp_offset, const int32_t* sorted_tk, const float* x_f32_base, float* y_f32_base, int rows, int cols, int x_per_tk, cudaStream_t st);
+extern "C" void iq4xs_int8_tc_moe_grouped_stream(const void* W_base, const int32_t* exp_count, const int32_t* exp_offset, const int32_t* sorted_tk, const float* x_f32_base, float* y_f32_base, int rows, int cols, int x_per_tk, cudaStream_t st);
 extern "C" void q4_k_wmma_moe_grouped_stream(const void* W_base, const int32_t* exp_count, const int32_t* exp_offset, const int32_t* sorted_tk, const float* x_f32_base, float* y_f32_base, int rows, int cols, int x_per_tk, cudaStream_t st);
 extern "C" void q5_k_wmma_moe_grouped_stream(const void* W_base, const int32_t* exp_count, const int32_t* exp_offset, const int32_t* sorted_tk, const float* x_f32_base, float* y_f32_base, int rows, int cols, int x_per_tk, cudaStream_t st);
 extern "C" void q4_k_gemv_v6_top8_stream(const void* W_base, const int32_t* d_exp_idx, const int32_t* xq, const float* xs, float* y, int rows, int cols, int x_batched, cudaStream_t st);
@@ -145,7 +146,7 @@ static inline void moe_wmma_grouped_dispatch(int ggml_type, const void* W_base,
     else if (ggml_type == 16) iq2_xxs_wmma_moe_grouped_stream(W_base, exp_count, exp_offset, sorted_tk, x_f32_base, y_f32_base, rows, cols, x_per_tk, st);
     else if (ggml_type == 17) iq2_xs_wmma_moe_grouped_stream(W_base, exp_count, exp_offset, sorted_tk, x_f32_base, y_f32_base, rows, cols, x_per_tk, st);
     else if (ggml_type == 29) iq1_m_wmma_moe_grouped_stream(W_base, exp_count, exp_offset, sorted_tk, x_f32_base, y_f32_base, rows, cols, x_per_tk, st);
-    else                      iq4xs_wmma_moe_grouped_stream(W_base, exp_count, exp_offset, sorted_tk, x_f32_base, y_f32_base, rows, cols, x_per_tk, st);
+    else                      iq4xs_int8_tc_moe_grouped_stream(W_base, exp_count, exp_offset, sorted_tk, x_f32_base, y_f32_base, rows, cols, x_per_tk, st);
 }
 extern "C" void argmax_248k_stream(const float* logits, int n, int32_t* out_id, cudaStream_t st);
 
@@ -773,6 +774,72 @@ __global__ void q4_k_rmsnorm_rope_cache_kernel(const float* __restrict__ k_in, c
     }
 }
 
+static constexpr int KV_PAGE_SIZE = 256;
+static constexpr int KV_MAX_PAGES = 1024; // 262,144 max ctx
+
+__global__ void q4_k_rmsnorm_rope_cache_paged_kernel(const float* __restrict__ k_in, const float* __restrict__ v_in,
+                                                     const float* __restrict__ k_norm,
+                                                     KvQ8Head* const* __restrict__ k_pages,
+                                                     KvQ8Head* const* __restrict__ v_pages,
+                                                     const int32_t* d_pos, float eps) {
+    int pos = *d_pos;
+    int h = blockIdx.x;
+    int j = threadIdx.x;
+    float v = k_in[h * 256 + j];
+    float sq = v * v;
+    for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xffffffff, sq, off);
+    __shared__ float sm[8];
+    if ((j & 31) == 0) sm[j >> 5] = sq;
+    __syncthreads();
+    __shared__ float inv;
+    if (j == 0) {
+        float s = 0.0f; for (int i = 0; i < 8; i++) s += sm[i];
+        inv = rsqrtf(s / 256.0f + eps);
+    }
+    __syncthreads();
+    __shared__ float s_k[256];
+    s_k[j] = v * inv * k_norm[j];
+    __syncthreads();
+    float k_rot = s_k[j];
+    if (j < 32) {
+        float freq = powf(10000000.0f, -2.0f * (float)j / 64.0f);
+        float ang = (float)pos * freq;
+        float c = cosf(ang), s = sinf(ang);
+        k_rot = s_k[j] * c - s_k[j + 32] * s;
+    } else if (j < 64) {
+        int jj = j - 32;
+        float freq = powf(10000000.0f, -2.0f * (float)jj / 64.0f);
+        float ang = (float)pos * freq;
+        float c = cosf(ang), s = sinf(ang);
+        k_rot = s_k[jj] * s + s_k[jj + 32] * c;
+    }
+    float v_val = v_in[h * 256 + j];
+    int wid = j >> 5;
+    int lane = j & 31;
+    float amax_k = fabsf(k_rot);
+    float amax_v = fabsf(v_val);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax_k = fmaxf(amax_k, __shfl_xor_sync(0xffffffff, amax_k, off));
+        amax_v = fmaxf(amax_v, __shfl_xor_sync(0xffffffff, amax_v, off));
+    }
+    float dk = amax_k * (1.0f / 127.0f);
+    float dv = amax_v * (1.0f / 127.0f);
+    float inv_dk = (amax_k > 0.0f) ? (127.0f / amax_k) : 0.0f;
+    float inv_dv = (amax_v > 0.0f) ? (127.0f / amax_v) : 0.0f;
+
+    int page = pos >> 8;
+    int off_in_page = (pos & 255) * 2 + h;
+    KvQ8Head* kp = k_pages[page];
+    KvQ8Head* vp = v_pages[page];
+    kp[off_in_page].qs[j] = (int8_t)__float2int_rn(k_rot * inv_dk);
+    vp[off_in_page].qs[j] = (int8_t)__float2int_rn(v_val * inv_dv);
+    if (lane == 0) {
+        kp[off_in_page].d[wid] = __float2half(dk);
+        vp[off_in_page].d[wid] = __float2half(dv);
+    }
+}
+
 // Exact GQA attention (16 Q heads, 2 KV heads, head_dim=256, Q8_0 KV) + sigmoid(gate)
 
 __global__ void q4_gqa_prefill_batch_kernel(const float* __restrict__ q_b,     // [B, 16, 256]
@@ -838,6 +905,129 @@ __global__ void q4_gqa_prefill_batch_kernel(const float* __restrict__ q_b,     /
         float g = gate[i];
         out[i] = (acc[i] * inv_l) * (1.0f / (1.0f + expf(-g)));
     }
+}
+
+__global__ void q4_gqa_prefill_batch_paged_kernel(const float* __restrict__ q_b,
+                                                  const float* __restrict__ gate_b,
+                                                  KvQ8Head* const* __restrict__ k_pages,
+                                                  KvQ8Head* const* __restrict__ v_pages,
+                                                  float* __restrict__ out_b,
+                                                  const int32_t* __restrict__ d_pos_b,
+                                                  int B) {
+    int h  = blockIdx.x;
+    int bi = blockIdx.y * 4 + (threadIdx.x >> 5);
+    if (bi >= B) return;
+    int lane = threadIdx.x & 31;
+    int blk = lane >> 2;
+    int hkv = h >> 3;
+    int n_kv_len = d_pos_b[bi] + 1;
+
+    const float4* q4 = reinterpret_cast<const float4*>(q_b + (size_t)bi * 4096 + h * 256 + lane * 8);
+    float4 qa = q4[0], qb = q4[1];
+    float qv[8] = { qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w };
+    float acc[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    float m = -1e30f, l = 0.0f;
+    const float scale = rsqrtf(256.0f);
+
+    int cur_page = -1;
+    const KvQ8Head* kp = nullptr;
+    const KvQ8Head* vp = nullptr;
+    for (int t = 0; t < n_kv_len; t++) {
+        int pg = t >> 8;
+        if (pg != cur_page) { cur_page = pg; kp = k_pages[pg]; vp = v_pages[pg]; }
+        const KvQ8Head& kh = kp[(t & 255) * 2 + hkv];
+        float dk = __half2float(kh.d[blk]);
+        uint2 kw = *reinterpret_cast<const uint2*>(&kh.qs[lane * 8]);
+        const int8_t* k8 = reinterpret_cast<const int8_t*>(&kw);
+        float prod = dk * (qv[0]*(float)k8[0] + qv[1]*(float)k8[1] + qv[2]*(float)k8[2] + qv[3]*(float)k8[3]
+                         + qv[4]*(float)k8[4] + qv[5]*(float)k8[5] + qv[6]*(float)k8[6] + qv[7]*(float)k8[7]);
+        #pragma unroll
+        for (int s = 16; s > 0; s >>= 1) prod += __shfl_down_sync(0xffffffff, prod, s);
+        float score = __shfl_sync(0xffffffff, prod, 0) * scale;
+        float m_new = fmaxf(m, score);
+        float exp_old = __expf(m - m_new);
+        float exp_new = __expf(score - m_new);
+        const KvQ8Head& vh = vp[(t & 255) * 2 + hkv];
+        float dv = __half2float(vh.d[blk]) * exp_new;
+        uint2 vw = *reinterpret_cast<const uint2*>(&vh.qs[lane * 8]);
+        const int8_t* v8 = reinterpret_cast<const int8_t*>(&vw);
+        acc[0] = acc[0] * exp_old + dv * (float)v8[0]; acc[1] = acc[1] * exp_old + dv * (float)v8[1];
+        acc[2] = acc[2] * exp_old + dv * (float)v8[2]; acc[3] = acc[3] * exp_old + dv * (float)v8[3];
+        acc[4] = acc[4] * exp_old + dv * (float)v8[4]; acc[5] = acc[5] * exp_old + dv * (float)v8[5];
+        acc[6] = acc[6] * exp_old + dv * (float)v8[6]; acc[7] = acc[7] * exp_old + dv * (float)v8[7];
+        l = l * exp_old + exp_new;
+        m = m_new;
+    }
+    float inv_l = 1.0f / l;
+    const float* gate = gate_b + (size_t)bi * 4096 + h * 256 + lane * 8;
+    float* out = out_b + (size_t)bi * 4096 + h * 256 + lane * 8;
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+        float g = gate[i];
+        out[i] = (acc[i] * inv_l) * (1.0f / (1.0f + expf(-g)));
+    }
+}
+
+__global__ void q4_gqa_flashdecode_splitk_paged_kernel(const float* __restrict__ q,
+                                                       KvQ8Head* const* __restrict__ k_pages,
+                                                       KvQ8Head* const* __restrict__ v_pages,
+                                                       float* __restrict__ fd_out,
+                                                       float* __restrict__ fd_ml,
+                                                       const int32_t* d_pos) {
+    int n_kv_len = (*d_pos) + 1;
+    int h = blockIdx.x;
+    int s = blockIdx.y;
+    int lane = threadIdx.x;
+    int blk = lane >> 2;
+    int hkv = h >> 3;
+    int chunk = (n_kv_len + FLASH_SPLIT_K - 1) / FLASH_SPLIT_K;
+    int t0 = s * chunk;
+    int t1 = t0 + chunk;
+    if (t1 > n_kv_len) t1 = n_kv_len;
+    int hs = h * FLASH_SPLIT_K + s;
+    if (t0 >= t1) {
+        if (lane == 0) { fd_ml[hs * 2 + 0] = -1e30f; fd_ml[hs * 2 + 1] = 0.0f; }
+        return;
+    }
+    const float4* q4 = reinterpret_cast<const float4*>(q + h * 256 + lane * 8);
+    float4 qa = q4[0], qb = q4[1];
+    float qv[8] = { qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w };
+    float acc[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    float m = -1e30f, l = 0.0f;
+    const float scale = rsqrtf(256.0f);
+    int cur_page = -1;
+    const KvQ8Head* kp = nullptr;
+    const KvQ8Head* vp = nullptr;
+    for (int t = t0; t < t1; t++) {
+        int pg = t >> 8;
+        if (pg != cur_page) { cur_page = pg; kp = k_pages[pg]; vp = v_pages[pg]; }
+        const KvQ8Head& kh = kp[(t & 255) * 2 + hkv];
+        float dk = __half2float(kh.d[blk]);
+        uint2 kw = *reinterpret_cast<const uint2*>(&kh.qs[lane * 8]);
+        const int8_t* k8 = reinterpret_cast<const int8_t*>(&kw);
+        float prod = dk * (qv[0]*(float)k8[0] + qv[1]*(float)k8[1] + qv[2]*(float)k8[2] + qv[3]*(float)k8[3]
+                         + qv[4]*(float)k8[4] + qv[5]*(float)k8[5] + qv[6]*(float)k8[6] + qv[7]*(float)k8[7]);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) prod += __shfl_down_sync(0xffffffff, prod, off);
+        float score = __shfl_sync(0xffffffff, prod, 0) * scale;
+        float m_new = fmaxf(m, score);
+        float exp_old = __expf(m - m_new);
+        float exp_new = __expf(score - m_new);
+        const KvQ8Head& vh = vp[(t & 255) * 2 + hkv];
+        float dv = __half2float(vh.d[blk]) * exp_new;
+        uint2 vw = *reinterpret_cast<const uint2*>(&vh.qs[lane * 8]);
+        const int8_t* v8 = reinterpret_cast<const int8_t*>(&vw);
+        acc[0] = acc[0] * exp_old + dv * (float)v8[0]; acc[1] = acc[1] * exp_old + dv * (float)v8[1];
+        acc[2] = acc[2] * exp_old + dv * (float)v8[2]; acc[3] = acc[3] * exp_old + dv * (float)v8[3];
+        acc[4] = acc[4] * exp_old + dv * (float)v8[4]; acc[5] = acc[5] * exp_old + dv * (float)v8[5];
+        acc[6] = acc[6] * exp_old + dv * (float)v8[6]; acc[7] = acc[7] * exp_old + dv * (float)v8[7];
+        l = l * exp_old + exp_new;
+        m = m_new;
+    }
+    float* out = fd_out + (size_t)hs * 256 + lane * 8;
+    #pragma unroll
+    for (int i = 0; i < 8; i++) out[i] = acc[i];
+    if (lane == 0) { fd_ml[hs * 2 + 0] = m; fd_ml[hs * 2 + 1] = l; }
 }
 
 // FlashDecoding Split-K GQA (16 Q heads x FLASH_SPLIT_K splits, 1 warp/block, Q8_0 KV)
@@ -1035,6 +1225,46 @@ __global__ void q4_shexp_gated_add_kernel(float* __restrict__ dst, const float* 
     }
     __syncthreads();
     for (int i = threadIdx.x; i < 2048; i += blockDim.x) dst[i] += g_sig * src[i];
+}
+
+__global__ void q4_moe_shexp_hc_combine_fused_kernel(
+    float* __restrict__ res_hc,
+    const float* __restrict__ ed8,
+    const float* __restrict__ d_tw,
+    const float* __restrict__ shexp_ed,
+    const float* __restrict__ w_shexp,
+    const float* __restrict__ x_mixed,
+    const float* __restrict__ inject4)
+{
+    __shared__ float sm[8];
+    __shared__ float g_sig;
+    __shared__ float s_tw[8];
+    __shared__ float s_inj[4];
+    if (threadIdx.x < 8) s_tw[threadIdx.x] = d_tw[threadIdx.x];
+    if (threadIdx.x < 4) s_inj[threadIdx.x] = inject4[threadIdx.x];
+    float local = 0.0f;
+    for (int i = threadIdx.x; i < 2048; i += 256) local += w_shexp[i] * x_mixed[i];
+    for (int off = 16; off > 0; off >>= 1) local += __shfl_down_sync(0xffffffff, local, off);
+    if ((threadIdx.x & 31) == 0) sm[threadIdx.x >> 5] = local;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float s = 0.0f; for (int i = 0; i < 8; i++) s += sm[i];
+        g_sig = 1.0f / (1.0f + expf(-s));
+    }
+    __syncthreads();
+    float gs = g_sig;
+    float w0 = s_tw[0], w1 = s_tw[1], w2 = s_tw[2], w3 = s_tw[3];
+    float w4 = s_tw[4], w5 = s_tw[5], w6 = s_tw[6], w7 = s_tw[7];
+    float inj0 = s_inj[0], inj1 = s_inj[1], inj2 = s_inj[2], inj3 = s_inj[3];
+    for (int i = threadIdx.x; i < 2048; i += 256) {
+        float v = ed8[0*2048 + i]*w0 + ed8[1*2048 + i]*w1 + ed8[2*2048 + i]*w2 + ed8[3*2048 + i]*w3
+                + ed8[4*2048 + i]*w4 + ed8[5*2048 + i]*w5 + ed8[6*2048 + i]*w6 + ed8[7*2048 + i]*w7
+                + gs * shexp_ed[i];
+        res_hc[0*2048 + i] += inj0 * v;
+        res_hc[1*2048 + i] += inj1 * v;
+        res_hc[2*2048 + i] += inj2 * v;
+        res_hc[3*2048 + i] += inj3 * v;
+    }
 }
 
 
@@ -1715,6 +1945,16 @@ struct GliccEngine {
     float* d_conv_hist[40];
     KvQ8Head* d_k_cache[40];
     KvQ8Head* d_v_cache[40];
+    KvQ8Head** d_k_pages[40];
+    KvQ8Head** d_v_pages[40];
+    KvQ8Head* h_k_pages[40][KV_MAX_PAGES];
+    KvQ8Head* h_v_pages[40][KV_MAX_PAGES];
+    KvQ8Head** d_mtp_k_pages;
+    KvQ8Head** d_mtp_v_pages;
+    KvQ8Head* h_mtp_k_pages[KV_MAX_PAGES];
+    KvQ8Head* h_mtp_v_pages[KV_MAX_PAGES];
+    int kv_alloc_pages;
+    int mtp_kv_alloc_pages;
     float *d_fd_out[3], *d_fd_ml[3];
 
     int ple_fd;
@@ -1778,7 +2018,7 @@ extern "C" GliccEngine* glicc_engine_create(const TrueLayerPtrs* layers, int n_l
     E->output_hc_is_q8 = output_hc_is_q8;
     E->token_embd_type = token_embd_type;
     E->output_weight_type = output_weight_type;
-    if (max_ctx > 131072) max_ctx = 131072;
+    if (max_ctx > 262144) max_ctx = 262144;
     E->max_ctx = max_ctx;
     E->cached_tokens = (int32_t*)malloc(sizeof(int32_t) * max_ctx);
     E->cached_len = 0;
@@ -1892,10 +2132,25 @@ extern "C" GliccEngine* glicc_engine_create(const TrueLayerPtrs* layers, int n_l
             cudaMalloc(&E->d_ssm_S[l],     (size_t)32 * 128 * 128 * 4);
             cudaMalloc(&E->d_conv_hist[l], (size_t)3 * 8192 * 4);
         } else {
-            size_t kv_bytes = (size_t)max_ctx * 2 * sizeof(KvQ8Head);
-            cudaMalloc(&E->d_k_cache[l], kv_bytes);
-            cudaMalloc(&E->d_v_cache[l], kv_bytes);
+            cudaMalloc(&E->d_k_pages[l], (size_t)KV_MAX_PAGES * sizeof(KvQ8Head*));
+            cudaMalloc(&E->d_v_pages[l], (size_t)KV_MAX_PAGES * sizeof(KvQ8Head*));
+            cudaMemset(E->d_k_pages[l], 0, (size_t)KV_MAX_PAGES * sizeof(KvQ8Head*));
+            cudaMemset(E->d_v_pages[l], 0, (size_t)KV_MAX_PAGES * sizeof(KvQ8Head*));
         }
+    }
+    // Allocate initial 4 pages (1024 tokens = ~11 MiB total across all full-attn layers)
+    E->kv_alloc_pages = 0;
+    for (int p = 0; p < 4; p++) {
+        for (int l = 0; l < n_layers; l++) {
+            if (!layers[l].is_full_attn) continue;
+            cudaSetDevice(layers[l].dev);
+            size_t pb = (size_t)KV_PAGE_SIZE * 2 * sizeof(KvQ8Head);
+            cudaMalloc(&E->h_k_pages[l][p], pb);
+            cudaMalloc(&E->h_v_pages[l][p], pb);
+            cudaMemcpy(&E->d_k_pages[l][p], &E->h_k_pages[l][p], sizeof(KvQ8Head*), cudaMemcpyHostToDevice);
+            cudaMemcpy(&E->d_v_pages[l][p], &E->h_v_pages[l][p], sizeof(KvQ8Head*), cudaMemcpyHostToDevice);
+        }
+        E->kv_alloc_pages = p + 1;
     }
     E->ple_fd = E->has_ple ? open(E->ple.gguf_path, O_RDONLY) : -1;
     if (E->ple_fd >= 0) {
@@ -1936,6 +2191,37 @@ static void glicc_engine_reset_state(GliccEngine* E) {
     }
     E->tok_hist[0] = E->tok_hist[1] = E->tok_hist[2] = 248044;
     E->cached_len = 0;
+}
+
+static void glicc_kv_ensure_pages(GliccEngine* E, int needed_pos) {
+    if (needed_pos < 0) return;
+    int need = (needed_pos / KV_PAGE_SIZE) + 1;
+    if (need > KV_MAX_PAGES) need = KV_MAX_PAGES;
+    if (need > E->kv_alloc_pages) {
+        size_t pb = (size_t)KV_PAGE_SIZE * 2 * sizeof(KvQ8Head);
+        for (int p = E->kv_alloc_pages; p < need; p++) {
+            for (int l = 0; l < E->n_layers; l++) {
+                if (!E->layers[l].is_full_attn) continue;
+                cudaSetDevice(E->layers[l].dev);
+                cudaMalloc(&E->h_k_pages[l][p], pb);
+                cudaMalloc(&E->h_v_pages[l][p], pb);
+                cudaMemcpy(&E->d_k_pages[l][p], &E->h_k_pages[l][p], sizeof(KvQ8Head*), cudaMemcpyHostToDevice);
+                cudaMemcpy(&E->d_v_pages[l][p], &E->h_v_pages[l][p], sizeof(KvQ8Head*), cudaMemcpyHostToDevice);
+            }
+        }
+        E->kv_alloc_pages = need;
+    }
+    if (E->has_mtp && need > E->mtp_kv_alloc_pages) {
+        cudaSetDevice(2);
+        size_t pb = (size_t)KV_PAGE_SIZE * 2 * sizeof(KvQ8Head);
+        for (int p = E->mtp_kv_alloc_pages; p < need; p++) {
+            cudaMalloc(&E->h_mtp_k_pages[p], pb);
+            cudaMalloc(&E->h_mtp_v_pages[p], pb);
+            cudaMemcpy(&E->d_mtp_k_pages[p], &E->h_mtp_k_pages[p], sizeof(KvQ8Head*), cudaMemcpyHostToDevice);
+            cudaMemcpy(&E->d_mtp_v_pages[p], &E->h_mtp_v_pages[p], sizeof(KvQ8Head*), cudaMemcpyHostToDevice);
+        }
+        E->mtp_kv_alloc_pages = need;
+    }
 }
 
 static void glicc_engine_capture_graphs(GliccEngine* E) {
@@ -1993,8 +2279,8 @@ static void glicc_engine_capture_graphs(GliccEngine* E) {
             dense_gemv_dispatch(L.attn_k_type, L.attn_k, E->d_mixed[d], (const int32_t*)E->d_xq2k[d], E->d_xs2k[d], E->d_k[d], 512, 2048, E->st[d]);
             dense_gemv_dispatch(L.attn_v_type, L.attn_v, E->d_mixed[d], (const int32_t*)E->d_xq2k[d], E->d_xs2k[d], E->d_v[d], 512, 2048, E->st[d]);
             q4_split_q_gate_rmsnorm_rope_kernel<<<16, 256, 0, E->st[d]>>>(E->d_qkv[d], (const float*)L.attn_q_norm, E->d_q[d], E->d_agate[d], E->d_pos[d], 1e-6f);
-            q4_k_rmsnorm_rope_cache_kernel<<<2, 256, 0, E->st[d]>>>(E->d_k[d], E->d_v[d], (const float*)L.attn_k_norm, E->d_k_cache[l], E->d_v_cache[l], E->d_pos[d], 1e-6f);
-            q4_gqa_flashdecode_splitk_kernel<<<dim3(16, FLASH_SPLIT_K), 32, 0, E->st[d]>>>(E->d_q[d], E->d_k_cache[l], E->d_v_cache[l], E->d_fd_out[d], E->d_fd_ml[d], E->d_pos[d]);
+            q4_k_rmsnorm_rope_cache_paged_kernel<<<2, 256, 0, E->st[d]>>>(E->d_k[d], E->d_v[d], (const float*)L.attn_k_norm, E->d_k_pages[l], E->d_v_pages[l], E->d_pos[d], 1e-6f);
+            q4_gqa_flashdecode_splitk_paged_kernel<<<dim3(16, FLASH_SPLIT_K), 32, 0, E->st[d]>>>(E->d_q[d], E->d_k_pages[l], E->d_v_pages[l], E->d_fd_out[d], E->d_fd_ml[d], E->d_pos[d]);
             q4_gqa_flashdecode_reduce_kernel<<<16, 256, 0, E->st[d]>>>(E->d_fd_out[d], E->d_fd_ml[d], E->d_agate[d], E->d_s_out[d]);
             q8_1_quant_stream(E->d_s_out[d], E->d_xq2k[d], E->d_xs2k[d], 4096, E->st[d]);
             dense_gemv_dispatch(L.attn_output_type, L.attn_output, E->d_s_out[d], (const int32_t*)E->d_xq2k[d], E->d_xs2k[d], E->d_ao[d], 2048, 4096, E->st[d]);
@@ -2081,8 +2367,8 @@ static void glicc_engine_capture_graphs(GliccEngine* E) {
             dense_gemv_dispatch(L.attn_k_type, L.attn_k, E->d_mixed[d], (const int32_t*)E->d_xq2k[d], E->d_xs2k[d], E->d_k[d], 512, 2048, E->st[d]);
             dense_gemv_dispatch(L.attn_v_type, L.attn_v, E->d_mixed[d], (const int32_t*)E->d_xq2k[d], E->d_xs2k[d], E->d_v[d], 512, 2048, E->st[d]);
             q4_split_q_gate_rmsnorm_rope_kernel<<<16, 256, 0, E->st[d]>>>(E->d_qkv[d], (const float*)L.attn_q_norm, E->d_q[d], E->d_agate[d], E->d_pos[d], 1e-6f);
-            q4_k_rmsnorm_rope_cache_kernel<<<2, 256, 0, E->st[d]>>>(E->d_k[d], E->d_v[d], (const float*)L.attn_k_norm, E->d_k_cache[l], E->d_v_cache[l], E->d_pos[d], 1e-6f);
-            q4_gqa_flashdecode_splitk_kernel<<<dim3(16, FLASH_SPLIT_K), 32, 0, E->st[d]>>>(E->d_q[d], E->d_k_cache[l], E->d_v_cache[l], E->d_fd_out[d], E->d_fd_ml[d], E->d_pos[d]);
+            q4_k_rmsnorm_rope_cache_paged_kernel<<<2, 256, 0, E->st[d]>>>(E->d_k[d], E->d_v[d], (const float*)L.attn_k_norm, E->d_k_pages[l], E->d_v_pages[l], E->d_pos[d], 1e-6f);
+            q4_gqa_flashdecode_splitk_paged_kernel<<<dim3(16, FLASH_SPLIT_K), 32, 0, E->st[d]>>>(E->d_q[d], E->d_k_pages[l], E->d_v_pages[l], E->d_fd_out[d], E->d_fd_ml[d], E->d_pos[d]);
             q4_gqa_flashdecode_reduce_kernel<<<16, 256, 0, E->st[d]>>>(E->d_fd_out[d], E->d_fd_ml[d], E->d_agate[d], E->d_s_out[d]);
             q8_1_quant_stream(E->d_s_out[d], E->d_xq2k[d], E->d_xs2k[d], 4096, E->st[d]);
             dense_gemv_dispatch(L.attn_output_type, L.attn_output, E->d_s_out[d], (const int32_t*)E->d_xq2k[d], E->d_xs2k[d], E->d_ao[d], 2048, 4096, E->st[d]);
@@ -2119,6 +2405,7 @@ static void glicc_engine_capture_graphs(GliccEngine* E) {
 
 
 static void glicc_engine_prefill_chunk(GliccEngine* E, const int32_t* tokens, int start_pos, int B) {
+    glicc_kv_ensure_pages(E, start_pos + B);
     // 1. Token embeddings + PLE embeddings for B tokens on GPU 0
     cudaSetDevice(0);
     for (int t = 0; t < B; t++) {
@@ -2232,7 +2519,7 @@ static void glicc_engine_prefill_chunk(GliccEngine* E, const int32_t* tokens, in
                                                                       E->d_sgate[d], E->d_beta[d], E->b_s_out[d] + t*4096);
                     q4_ssm_norm_gated_kernel<<<32, 128, 0, E->st[d]>>>(E->b_s_out[d] + t*4096, (const float*)L.ssm_norm, E->b_qkv[d] + t*12288 + 8192, 1e-6f);
                     if (B == 2 && t == 0 && E->has_mtp) {
-                        cudaMemcpyAsync(E->d_ssm_S_snap[l], E->d_ssm_S[l], (size_t)32 * 128 * 128 * 4, cudaMemcpyDeviceToHost, E->st[d]);
+                        cudaMemcpyAsync(E->d_ssm_S_snap[l], E->d_ssm_S[l], (size_t)32 * 128 * 128 * 4, cudaMemcpyDeviceToDevice, E->st[d]);
                         cudaMemcpyAsync(E->d_conv_hist_snap[l], E->d_conv_hist[l], (size_t)3 * 8192 * 4, cudaMemcpyDeviceToDevice, E->st[d]);
                     }
                 }
@@ -2245,15 +2532,15 @@ static void glicc_engine_prefill_chunk(GliccEngine* E, const int32_t* tokens, in
             dense_gemm_dispatch(d, L.attn_v_type, L.attn_v, E->b_mixed[d], (const int32_t*)E->b_xq2k[d], E->b_xs2k[d], E->b_v[d], 512, 2048, B, E->st[d]);
             for (int t = 0; t < B; t++) {
                 q4_split_q_gate_rmsnorm_rope_kernel<<<16, 256, 0, E->st[d]>>>(E->b_qkv[d] + t*8192, (const float*)L.attn_q_norm, E->b_q[d] + t*4096, E->b_agate[d] + t*4096, E->d_pos_b[d] + t, 1e-6f);
-                q4_k_rmsnorm_rope_cache_kernel<<<2, 256, 0, E->st[d]>>>(E->b_k[d] + t*512, E->b_v[d] + t*512, (const float*)L.attn_k_norm, E->d_k_cache[l], E->d_v_cache[l], E->d_pos_b[d] + t, 1e-6f);
+                q4_k_rmsnorm_rope_cache_paged_kernel<<<2, 256, 0, E->st[d]>>>(E->b_k[d] + t*512, E->b_v[d] + t*512, (const float*)L.attn_k_norm, E->d_k_pages[l], E->d_v_pages[l], E->d_pos_b[d] + t, 1e-6f);
             }
             if (B <= 4) {
                 for (int t = 0; t < B; t++) {
-                    q4_gqa_flashdecode_splitk_kernel<<<dim3(16, FLASH_SPLIT_K), 32, 0, E->st[d]>>>(E->b_q[d] + t*4096, E->d_k_cache[l], E->d_v_cache[l], E->d_fd_out[d], E->d_fd_ml[d], E->d_pos_b[d] + t);
+                    q4_gqa_flashdecode_splitk_paged_kernel<<<dim3(16, FLASH_SPLIT_K), 32, 0, E->st[d]>>>(E->b_q[d] + t*4096, E->d_k_pages[l], E->d_v_pages[l], E->d_fd_out[d], E->d_fd_ml[d], E->d_pos_b[d] + t);
                     q4_gqa_flashdecode_reduce_kernel<<<16, 256, 0, E->st[d]>>>(E->d_fd_out[d], E->d_fd_ml[d], E->b_agate[d] + t*4096, E->b_s_out[d] + t*4096);
                 }
             } else {
-                q4_gqa_prefill_batch_kernel<<<dim3(16, (B + 3) / 4), 128, 0, E->st[d]>>>(E->b_q[d], E->b_agate[d], E->d_k_cache[l], E->d_v_cache[l], E->b_s_out[d], E->d_pos_b[d], B);
+                q4_gqa_prefill_batch_paged_kernel<<<dim3(16, (B + 3) / 4), 128, 0, E->st[d]>>>(E->b_q[d], E->b_agate[d], E->d_k_pages[l], E->d_v_pages[l], E->b_s_out[d], E->d_pos_b[d], B);
             }
             if (B < 8) q8_1_quant_stream(E->b_s_out[d], E->b_xq2k[d], E->b_xs2k[d], B * 4096, E->st[d]);
             dense_gemm_dispatch(d, L.attn_output_type, L.attn_output, E->b_s_out[d], (const int32_t*)E->b_xq2k[d], E->b_xs2k[d], E->b_ao[d], 2048, 4096, B, E->st[d]);
@@ -2388,7 +2675,7 @@ static void glicc_engine_prefill_stage_dev(GliccEngine* E, int d, int B, float* 
                                                                       E->d_sgate[d], E->d_beta[d], E->b_s_out[d] + t*4096);
                     q4_ssm_norm_gated_kernel<<<32, 128, 0, E->st[d]>>>(E->b_s_out[d] + t*4096, (const float*)L.ssm_norm, E->b_qkv[d] + t*12288 + 8192, 1e-6f);
                     if (B == 2 && t == 0 && E->has_mtp) {
-                        cudaMemcpyAsync(E->d_ssm_S_snap[l], E->d_ssm_S[l], (size_t)32 * 128 * 128 * 4, cudaMemcpyDeviceToHost, E->st[d]);
+                        cudaMemcpyAsync(E->d_ssm_S_snap[l], E->d_ssm_S[l], (size_t)32 * 128 * 128 * 4, cudaMemcpyDeviceToDevice, E->st[d]);
                         cudaMemcpyAsync(E->d_conv_hist_snap[l], E->d_conv_hist[l], (size_t)3 * 8192 * 4, cudaMemcpyDeviceToDevice, E->st[d]);
                     }
                 }
@@ -2401,15 +2688,15 @@ static void glicc_engine_prefill_stage_dev(GliccEngine* E, int d, int B, float* 
             dense_gemm_dispatch(d, L.attn_v_type, L.attn_v, E->b_mixed[d], (const int32_t*)E->b_xq2k[d], E->b_xs2k[d], E->b_v[d], 512, 2048, B, E->st[d]);
             for (int t = 0; t < B; t++) {
                 q4_split_q_gate_rmsnorm_rope_kernel<<<16, 256, 0, E->st[d]>>>(E->b_qkv[d] + t*8192, (const float*)L.attn_q_norm, E->b_q[d] + t*4096, E->b_agate[d] + t*4096, pos_buf + t, 1e-6f);
-                q4_k_rmsnorm_rope_cache_kernel<<<2, 256, 0, E->st[d]>>>(E->b_k[d] + t*512, E->b_v[d] + t*512, (const float*)L.attn_k_norm, E->d_k_cache[l], E->d_v_cache[l], pos_buf + t, 1e-6f);
+                q4_k_rmsnorm_rope_cache_paged_kernel<<<2, 256, 0, E->st[d]>>>(E->b_k[d] + t*512, E->b_v[d] + t*512, (const float*)L.attn_k_norm, E->d_k_pages[l], E->d_v_pages[l], pos_buf + t, 1e-6f);
             }
             if (B <= 4) {
                 for (int t = 0; t < B; t++) {
-                    q4_gqa_flashdecode_splitk_kernel<<<dim3(16, FLASH_SPLIT_K), 32, 0, E->st[d]>>>(E->b_q[d] + t*4096, E->d_k_cache[l], E->d_v_cache[l], E->d_fd_out[d], E->d_fd_ml[d], pos_buf + t);
+                    q4_gqa_flashdecode_splitk_paged_kernel<<<dim3(16, FLASH_SPLIT_K), 32, 0, E->st[d]>>>(E->b_q[d] + t*4096, E->d_k_pages[l], E->d_v_pages[l], E->d_fd_out[d], E->d_fd_ml[d], pos_buf + t);
                     q4_gqa_flashdecode_reduce_kernel<<<16, 256, 0, E->st[d]>>>(E->d_fd_out[d], E->d_fd_ml[d], E->b_agate[d] + t*4096, E->b_s_out[d] + t*4096);
                 }
             } else {
-                q4_gqa_prefill_batch_kernel<<<dim3(16, (B + 3) / 4), 128, 0, E->st[d]>>>(E->b_q[d], E->b_agate[d], E->d_k_cache[l], E->d_v_cache[l], E->b_s_out[d], pos_buf, B);
+                q4_gqa_prefill_batch_paged_kernel<<<dim3(16, (B + 3) / 4), 128, 0, E->st[d]>>>(E->b_q[d], E->b_agate[d], E->d_k_pages[l], E->d_v_pages[l], E->b_s_out[d], pos_buf, B);
             }
             if (B < 8) q8_1_quant_stream(E->b_s_out[d], E->b_xq2k[d], E->b_xs2k[d], B * 4096, E->st[d]);
             dense_gemm_dispatch(d, L.attn_output_type, L.attn_output, E->b_s_out[d], (const int32_t*)E->b_xq2k[d], E->b_xs2k[d], E->b_ao[d], 2048, 4096, B, E->st[d]);
@@ -2583,12 +2870,16 @@ extern "C" void glicc_engine_attach_mtp(GliccEngine* E, const MtpPtrs* mtp) {
     cudaMalloc(&E->d_mtp_res,  8192*4);
     cudaMalloc(&E->d_logits2, (size_t)2 * 248320 * 4);
     cudaMalloc(&E->d_arg2, 8);
-    cudaMalloc(&E->d_mtp_k_cache, (size_t)E->max_ctx * 2 * sizeof(KvQ8Head));
-    cudaMalloc(&E->d_mtp_v_cache, (size_t)E->max_ctx * 2 * sizeof(KvQ8Head));
+    cudaMalloc(&E->d_mtp_k_pages, (size_t)KV_MAX_PAGES * sizeof(KvQ8Head*));
+    cudaMalloc(&E->d_mtp_v_pages, (size_t)KV_MAX_PAGES * sizeof(KvQ8Head*));
+    cudaMemset(E->d_mtp_k_pages, 0, (size_t)KV_MAX_PAGES * sizeof(KvQ8Head*));
+    cudaMemset(E->d_mtp_v_pages, 0, (size_t)KV_MAX_PAGES * sizeof(KvQ8Head*));
+    E->mtp_kv_alloc_pages = 0;
+    glicc_kv_ensure_pages(E, 4 * KV_PAGE_SIZE - 1);
     for (int l = 0; l < E->n_layers; l++) {
         cudaSetDevice(E->layers[l].dev);
         if (!E->layers[l].is_full_attn) {
-            cudaMallocHost(&E->d_ssm_S_snap[l], (size_t)32 * 128 * 128 * 4);
+            cudaMalloc(&E->d_ssm_S_snap[l], (size_t)32 * 128 * 128 * 4);
             cudaMalloc(&E->d_conv_hist_snap[l], (size_t)3 * 8192 * 4);
         }
     }
@@ -2654,8 +2945,8 @@ static int32_t glicc_engine_mtp_draft(GliccEngine* E, int32_t tok0, const float*
     mtp_gemv(M.attn_k, (const int32_t*)E->d_xq2k[2], E->d_xs2k[2], E->d_k[2],   512,  2048);
     mtp_gemv(M.attn_v, (const int32_t*)E->d_xq2k[2], E->d_xs2k[2], E->d_v[2],   512,  2048);
     q4_split_q_gate_rmsnorm_rope_kernel<<<16, 256, 0, st>>>(E->d_qkv[2], (const float*)M.attn_q_norm, E->d_q[2], E->d_agate[2], E->d_pos[2], 1e-6f);
-    q4_k_rmsnorm_rope_cache_kernel<<<2, 256, 0, st>>>(E->d_k[2], E->d_v[2], (const float*)M.attn_k_norm, E->d_mtp_k_cache, E->d_mtp_v_cache, E->d_pos[2], 1e-6f);
-    q4_gqa_flashdecode_splitk_kernel<<<dim3(16, FLASH_SPLIT_K), 32, 0, st>>>(E->d_q[2], E->d_mtp_k_cache, E->d_mtp_v_cache, E->d_fd_out[2], E->d_fd_ml[2], E->d_pos[2]);
+    q4_k_rmsnorm_rope_cache_paged_kernel<<<2, 256, 0, st>>>(E->d_k[2], E->d_v[2], (const float*)M.attn_k_norm, E->d_mtp_k_pages, E->d_mtp_v_pages, E->d_pos[2], 1e-6f);
+    q4_gqa_flashdecode_splitk_paged_kernel<<<dim3(16, FLASH_SPLIT_K), 32, 0, st>>>(E->d_q[2], E->d_mtp_k_pages, E->d_mtp_v_pages, E->d_fd_out[2], E->d_fd_ml[2], E->d_pos[2]);
     q4_gqa_flashdecode_reduce_kernel<<<16, 256, 0, st>>>(E->d_fd_out[2], E->d_fd_ml[2], E->d_agate[2], E->d_s_out[2]);
     q8_1_quant_stream(E->d_s_out[2], E->d_xq2k[2], E->d_xs2k[2], 4096, st);
     mtp_gemv(M.attn_output, (const int32_t*)E->d_xq2k[2], E->d_xs2k[2], E->d_ao[2], 2048, 4096);
@@ -2714,7 +3005,7 @@ static void glicc_engine_snapshot_state(GliccEngine* E) {
         int d = E->layers[l].dev;
         if (!E->layers[l].is_full_attn) {
             cudaSetDevice(d);
-            cudaMemcpyAsync(E->d_ssm_S_snap[l],     E->d_ssm_S[l],     (size_t)32 * 128 * 128 * 4, cudaMemcpyDeviceToHost, E->st[d]);
+            cudaMemcpyAsync(E->d_ssm_S_snap[l],     E->d_ssm_S[l],     (size_t)32 * 128 * 128 * 4, cudaMemcpyDeviceToDevice, E->st[d]);
             cudaMemcpyAsync(E->d_conv_hist_snap[l], E->d_conv_hist[l], (size_t)3 * 8192 * 4,       cudaMemcpyDeviceToDevice, E->st[d]);
         }
     }
@@ -2730,7 +3021,7 @@ static void glicc_engine_restore_state(GliccEngine* E) {
         int d = E->layers[l].dev;
         if (!E->layers[l].is_full_attn) {
             cudaSetDevice(d);
-            cudaMemcpyAsync(E->d_ssm_S[l],     E->d_ssm_S_snap[l],     (size_t)32 * 128 * 128 * 4, cudaMemcpyHostToDevice, E->st[d]);
+            cudaMemcpyAsync(E->d_ssm_S[l],     E->d_ssm_S_snap[l],     (size_t)32 * 128 * 128 * 4, cudaMemcpyDeviceToDevice, E->st[d]);
             cudaMemcpyAsync(E->d_conv_hist[l], E->d_conv_hist_snap[l], (size_t)3 * 8192 * 4,       cudaMemcpyDeviceToDevice, E->st[d]);
         }
     }
@@ -2925,9 +3216,13 @@ static void glicc_engine_save_ram_ckpt(GliccEngine* E, int len) {
             cudaMemcpy(ck->S[l],    E->d_ssm_S[l],     (size_t)32 * 128 * 128 * 4, cudaMemcpyDeviceToHost);
             cudaMemcpy(ck->conv[l], E->d_conv_hist[l], (size_t)3 * 8192 * 4,       cudaMemcpyDeviceToHost);
         } else {
-            size_t kv_b = (size_t)len * 2 * sizeof(KvQ8Head);
-            cudaMemcpy(ck->k[l], E->d_k_cache[l], kv_b, cudaMemcpyDeviceToHost);
-            cudaMemcpy(ck->v[l], E->d_v_cache[l], kv_b, cudaMemcpyDeviceToHost);
+            int np = (len + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE;
+            for (int p = 0; p < np; p++) {
+                int cnt = (len - p * KV_PAGE_SIZE < KV_PAGE_SIZE) ? (len - p * KV_PAGE_SIZE) : KV_PAGE_SIZE;
+                size_t pb = (size_t)cnt * 2 * sizeof(KvQ8Head);
+                cudaMemcpy(ck->k[l] + (size_t)p * KV_PAGE_SIZE * 2, E->h_k_pages[l][p], pb, cudaMemcpyDeviceToHost);
+                cudaMemcpy(ck->v[l] + (size_t)p * KV_PAGE_SIZE * 2, E->h_v_pages[l][p], pb, cudaMemcpyDeviceToHost);
+            }
         }
     }
     if (E->ple_fd >= 0) {
@@ -2943,6 +3238,7 @@ static void glicc_engine_save_ram_ckpt(GliccEngine* E, int len) {
 static void glicc_engine_restore_ram_ckpt(GliccEngine* E, int slot) {
     RamCkptSlot* ck = &E->ram_ckpts[slot];
     int len = ck->len;
+    glicc_kv_ensure_pages(E, len);
     for (int l = 0; l < E->n_layers; l++) {
         int d = E->layers[l].dev;
         cudaSetDevice(d);
@@ -2950,9 +3246,13 @@ static void glicc_engine_restore_ram_ckpt(GliccEngine* E, int slot) {
             cudaMemcpy(E->d_ssm_S[l],     ck->S[l],    (size_t)32 * 128 * 128 * 4, cudaMemcpyHostToDevice);
             cudaMemcpy(E->d_conv_hist[l], ck->conv[l], (size_t)3 * 8192 * 4,       cudaMemcpyHostToDevice);
         } else {
-            size_t kv_b = (size_t)len * 2 * sizeof(KvQ8Head);
-            cudaMemcpy(E->d_k_cache[l], ck->k[l], kv_b, cudaMemcpyHostToDevice);
-            cudaMemcpy(E->d_v_cache[l], ck->v[l], kv_b, cudaMemcpyHostToDevice);
+            int np = (len + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE;
+            for (int p = 0; p < np; p++) {
+                int cnt = (len - p * KV_PAGE_SIZE < KV_PAGE_SIZE) ? (len - p * KV_PAGE_SIZE) : KV_PAGE_SIZE;
+                size_t pb = (size_t)cnt * 2 * sizeof(KvQ8Head);
+                cudaMemcpy(E->h_k_pages[l][p], ck->k[l] + (size_t)p * KV_PAGE_SIZE * 2, pb, cudaMemcpyHostToDevice);
+                cudaMemcpy(E->h_v_pages[l][p], ck->v[l] + (size_t)p * KV_PAGE_SIZE * 2, pb, cudaMemcpyHostToDevice);
+            }
         }
     }
     if (E->ple_fd >= 0) {
@@ -2977,6 +3277,7 @@ extern "C" int glicc_engine_generate(GliccEngine* E,
     cudaMemsetAsync(E->d_recent64, 0xff, 128 * 4, E->st[2]);
     E->recent_pos = 0;
     if (n_prompt > E->max_ctx - 16) n_prompt = E->max_ctx - 16;
+    glicc_kv_ensure_pages(E, n_prompt + max_gen + 8);
 
     // Exact-prefix continuation check (saves 100% of prefill on multi-turn omp!)
     int start_pos = 0;
@@ -3044,21 +3345,30 @@ extern "C" int glicc_engine_generate(GliccEngine* E,
         start_pos = next_pos;
     }
     int mtp_accepts = 0, mtp_trials = 0;
+    double mtp_draft_ms = 0.0, mtp_b2_ms = 0.0, mtp_lm2_ms = 0.0;
     const float* last_h_gpu2 = E->d_res[2];
     for (int pos = start_pos; pos < total_steps; pos++) {
         if (pos == n_prompt) { clock_gettime(CLOCK_MONOTONIC, &ts0); gen_started = 1; }
         if (pos < n_prompt) cur_tok = prompt_tokens[pos];
 
         // --- Native blk.40 MTP Speculative Decode (Draft 1 -> Batch-2 Verify -> Accept 2 or Rollback!) ---
-        if (E->has_mtp && E->s_temp <= 0.0f && E->s_pres_pen <= 0.0f && pos >= n_prompt && pos + 1 < total_steps) {
+        if (E->has_mtp && pos >= n_prompt && pos + 1 < total_steps) {
+            struct timespec m0, m1, m2, m3;
+            clock_gettime(CLOCK_MONOTONIC, &m0);
             int32_t draft_tok = glicc_engine_mtp_draft(E, cur_tok, last_h_gpu2, pos - 1);
+            clock_gettime(CLOCK_MONOTONIC, &m1);
             int32_t pair[2] = { cur_tok, draft_tok };
             // Copy pair into cached_tokens at pos, pos+1 and run Batch-2 verify!
             int32_t tmp_buf[2] = { pair[0], pair[1] };
             // glicc_engine_prefill_chunk reads tokens[start_pos + t], so pass (tmp_buf - pos)
             glicc_engine_prefill_chunk(E, tmp_buf - pos, pos, 2);
+            clock_gettime(CLOCK_MONOTONIC, &m2);
             int32_t ver_pair[2] = { 0, 0 };
             glicc_engine_lm_head_batch2(E, E->b_res[2], ver_pair);
+            clock_gettime(CLOCK_MONOTONIC, &m3);
+            mtp_draft_ms += (m1.tv_sec - m0.tv_sec)*1e3 + (m1.tv_nsec - m0.tv_nsec)*1e-6;
+            mtp_b2_ms    += (m2.tv_sec - m1.tv_sec)*1e3 + (m2.tv_nsec - m1.tv_nsec)*1e-6;
+            mtp_lm2_ms   += (m3.tv_sec - m2.tv_sec)*1e3 + (m3.tv_nsec - m2.tv_nsec)*1e-6;
             int32_t ver1 = ver_pair[0], ver2 = ver_pair[1];
             mtp_trials++;
             if (ver1 == draft_tok) {
@@ -3138,7 +3448,7 @@ extern "C" int glicc_engine_generate(GliccEngine* E,
     double sec = gen_started ? ((ts1.tv_sec - ts0.tv_sec) + (ts1.tv_nsec - ts0.tv_nsec) * 1e-9) : 0.0;
     if (gen_count > 1) printf("  [PROFILE/tok] ple=%.2f ms | gpu0=%.2f ms | gpu1=%.2f ms | gpu2=%.2f ms | total=%.2f ms\n", sum_ple/(gen_count-1), sum_g0/(gen_count-1), sum_g1/(gen_count-1), sum_g2/(gen_count-1), (sum_ple+sum_g0+sum_g1+sum_g2)/(gen_count-1));
     *out_n_gen = gen_count;
-    if (mtp_trials > 0) { printf("  [MTP blk.40] accept=%d/%d (%.1f%%)\n", mtp_accepts, mtp_trials, 100.0*mtp_accepts/mtp_trials); fflush(stdout); }
+    if (mtp_trials > 0) { printf("  [MTP blk.40] accept=%d/%d (%.1f%%) | draft=%.2fms b2_layers=%.2fms lm2=%.2fms total=%.2fms\n", mtp_accepts, mtp_trials, 100.0*mtp_accepts/mtp_trials, mtp_draft_ms/mtp_trials, mtp_b2_ms/mtp_trials, mtp_lm2_ms/mtp_trials, (mtp_draft_ms+mtp_b2_ms+mtp_lm2_ms)/mtp_trials); fflush(stdout); }
     *out_tps = (sec > 1e-6 && gen_count > 1) ? ((double)(gen_count - 1) / sec) : 0.0;
     return 0;
 }

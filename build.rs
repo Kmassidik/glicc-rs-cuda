@@ -8,6 +8,7 @@ fn main() {
         "kernels/qwen4_full_e2e.cu",
         "kernels/qwen4_wmma_moe.cu",
         "kernels/qwen4_gsq_quants.cu",
+        "kernels/qwen4_int8_pgemm.cu",
     ];
     let out_dir = std::env::var("OUT_DIR").unwrap();
     let mut objs = Vec::new();
