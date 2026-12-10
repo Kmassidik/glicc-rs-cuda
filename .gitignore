@@ -4,6 +4,17 @@
 *.a
 *.o
 *.so
+*.ptx
+*.cubin
+*.out
+*.tmp
+*.log
+*.ncu-rep
+*.nsys-rep
+*.sqlite
+*.db
+.env
+.env.*
 __pycache__/
 *.pyc
 .DS_Store
