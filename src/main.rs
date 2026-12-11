@@ -96,6 +96,9 @@ struct TrueLayerPtrs {
     attn_k_type: i32,
     attn_v_type: i32,
     attn_output_type: i32,
+    ffn_gate_shexp_type: i32,
+    ffn_up_shexp_type: i32,
+    ffn_down_shexp_type: i32,
 }
 
 type GliccTokenCb = extern "C" fn(tok_id: i32, user: *mut c_void) -> i32;
@@ -282,6 +285,9 @@ fn main() {
             attn_k_type:         if is_full == 1 { g(&format!("blk.{l}.attn_k.weight")).ggml_type as i32 } else { 8 },
             attn_v_type:         if is_full == 1 { g(&format!("blk.{l}.attn_v.weight")).ggml_type as i32 } else { 8 },
             attn_output_type:    if is_full == 1 { g(&format!("blk.{l}.attn_output.weight")).ggml_type as i32 } else { 8 },
+            ffn_gate_shexp_type: g(&format!("blk.{l}.ffn_gate_shexp.weight")).ggml_type as i32,
+            ffn_up_shexp_type:   g(&format!("blk.{l}.ffn_up_shexp.weight")).ggml_type as i32,
+            ffn_down_shexp_type: g(&format!("blk.{l}.ffn_down_shexp.weight")).ggml_type as i32,
         });
     }
 

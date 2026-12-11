@@ -706,11 +706,11 @@ __global__ void q4_split_q_gate_rmsnorm_rope_kernel(const float* __restrict__ q_
     }
 }
 
-// Q8_0 KV cache head: 256 dims = 8 blocks of 32 int8 + 8 FP16 scales = 272 bytes (16-byte aligned)
+// Q4_0 KV cache head: 256 dims = 8 blocks of (1 FP16 scale + 16 packed nibble bytes) = 144 bytes (16-byte aligned)
 #define FLASH_SPLIT_K 64
 struct KvQ8Head {
     half d[8];
-    int8_t qs[256];
+    uint8_t qs[128];
 };
 
 __global__ void q4_k_rmsnorm_rope_cache_kernel(const float* __restrict__ k_in, const float* __restrict__ v_in,
@@ -760,14 +760,21 @@ __global__ void q4_k_rmsnorm_rope_cache_kernel(const float* __restrict__ k_in, c
         amax_k = fmaxf(amax_k, __shfl_xor_sync(0xffffffff, amax_k, off));
         amax_v = fmaxf(amax_v, __shfl_xor_sync(0xffffffff, amax_v, off));
     }
-    float dk = amax_k * (1.0f / 127.0f);
-    float dv = amax_v * (1.0f / 127.0f);
-    float inv_dk = (amax_k > 0.0f) ? (127.0f / amax_k) : 0.0f;
-    float inv_dv = (amax_v > 0.0f) ? (127.0f / amax_v) : 0.0f;
+    float dk = amax_k * (1.0f / 7.0f);
+    float dv = amax_v * (1.0f / 7.0f);
+    float inv_dk = (amax_k > 0.0f) ? (7.0f / amax_k) : 0.0f;
+    float inv_dv = (amax_v > 0.0f) ? (7.0f / amax_v) : 0.0f;
+
+    int qk = max(0, min(15, __float2int_rn(k_rot * inv_dk) + 8));
+    int qv = max(0, min(15, __float2int_rn(v_val * inv_dv) + 8));
+    int qk_hi = __shfl_down_sync(0xffffffff, qk, 16);
+    int qv_hi = __shfl_down_sync(0xffffffff, qv, 16);
 
     size_t slot = (size_t)pos * 2 + h;
-    k_cache[slot].qs[j] = (int8_t)__float2int_rn(k_rot * inv_dk);
-    v_cache[slot].qs[j] = (int8_t)__float2int_rn(v_val * inv_dv);
+    if (lane < 16) {
+        k_cache[slot].qs[wid * 16 + lane] = (uint8_t)((qk & 0x0f) | ((qk_hi & 0x0f) << 4));
+        v_cache[slot].qs[wid * 16 + lane] = (uint8_t)((qv & 0x0f) | ((qv_hi & 0x0f) << 4));
+    }
     if (lane == 0) {
         k_cache[slot].d[wid] = __float2half(dk);
         v_cache[slot].d[wid] = __float2half(dv);
@@ -823,17 +830,24 @@ __global__ void q4_k_rmsnorm_rope_cache_paged_kernel(const float* __restrict__ k
         amax_k = fmaxf(amax_k, __shfl_xor_sync(0xffffffff, amax_k, off));
         amax_v = fmaxf(amax_v, __shfl_xor_sync(0xffffffff, amax_v, off));
     }
-    float dk = amax_k * (1.0f / 127.0f);
-    float dv = amax_v * (1.0f / 127.0f);
-    float inv_dk = (amax_k > 0.0f) ? (127.0f / amax_k) : 0.0f;
-    float inv_dv = (amax_v > 0.0f) ? (127.0f / amax_v) : 0.0f;
+    float dk = amax_k * (1.0f / 7.0f);
+    float dv = amax_v * (1.0f / 7.0f);
+    float inv_dk = (amax_k > 0.0f) ? (7.0f / amax_k) : 0.0f;
+    float inv_dv = (amax_v > 0.0f) ? (7.0f / amax_v) : 0.0f;
+
+    int qk = max(0, min(15, __float2int_rn(k_rot * inv_dk) + 8));
+    int qv = max(0, min(15, __float2int_rn(v_val * inv_dv) + 8));
+    int qk_hi = __shfl_down_sync(0xffffffff, qk, 16);
+    int qv_hi = __shfl_down_sync(0xffffffff, qv, 16);
 
     int page = pos >> 8;
     int off_in_page = (pos & 255) * 2 + h;
     KvQ8Head* kp = k_pages[page];
     KvQ8Head* vp = v_pages[page];
-    kp[off_in_page].qs[j] = (int8_t)__float2int_rn(k_rot * inv_dk);
-    vp[off_in_page].qs[j] = (int8_t)__float2int_rn(v_val * inv_dv);
+    if (lane < 16) {
+        kp[off_in_page].qs[wid * 16 + lane] = (uint8_t)((qk & 0x0f) | ((qk_hi & 0x0f) << 4));
+        vp[off_in_page].qs[wid * 16 + lane] = (uint8_t)((qv & 0x0f) | ((qv_hi & 0x0f) << 4));
+    }
     if (lane == 0) {
         kp[off_in_page].d[wid] = __float2half(dk);
         vp[off_in_page].d[wid] = __float2half(dv);
@@ -863,16 +877,21 @@ __global__ void q4_gqa_prefill_batch_kernel(const float* __restrict__ q_b,     /
     float acc[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
     float m = -1e30f, l = 0.0f;
     const float scale = rsqrtf(256.0f);
+    int q4_off = blk * 16 + (lane & 1) * 8;
+    int q4_shift = ((lane >> 1) & 1) << 2;
 
     for (int t = 0; t < n_kv_len; t++) {
         size_t slot = (size_t)t * 2 + hkv;
         const KvQ8Head& kh = k_cache[slot];
         float dk = __half2float(kh.d[blk]);
-        uint2 kw = *reinterpret_cast<const uint2*>(&kh.qs[lane * 8]);
-        const int8_t* k8 = reinterpret_cast<const int8_t*>(&kw);
+        uint2 kw = *reinterpret_cast<const uint2*>(&kh.qs[q4_off]);
+        uint32_t k0 = (kw.x >> q4_shift) & 0x0f0f0f0fu;
+        uint32_t k1 = (kw.y >> q4_shift) & 0x0f0f0f0fu;
+        const uint8_t* kb0 = reinterpret_cast<const uint8_t*>(&k0);
+        const uint8_t* kb1 = reinterpret_cast<const uint8_t*>(&k1);
 
-        float prod = dk * (qv[0]*(float)k8[0] + qv[1]*(float)k8[1] + qv[2]*(float)k8[2] + qv[3]*(float)k8[3]
-                         + qv[4]*(float)k8[4] + qv[5]*(float)k8[5] + qv[6]*(float)k8[6] + qv[7]*(float)k8[7]);
+        float prod = dk * (qv[0]*(float)((int)kb0[0] - 8) + qv[1]*(float)((int)kb0[1] - 8) + qv[2]*(float)((int)kb0[2] - 8) + qv[3]*(float)((int)kb0[3] - 8)
+                         + qv[4]*(float)((int)kb1[0] - 8) + qv[5]*(float)((int)kb1[1] - 8) + qv[6]*(float)((int)kb1[2] - 8) + qv[7]*(float)((int)kb1[3] - 8));
         #pragma unroll
         for (int s = 16; s > 0; s >>= 1) prod += __shfl_down_sync(0xffffffff, prod, s);
         float score = __shfl_sync(0xffffffff, prod, 0) * scale;
@@ -883,17 +902,20 @@ __global__ void q4_gqa_prefill_batch_kernel(const float* __restrict__ q_b,     /
 
         const KvQ8Head& vh = v_cache[slot];
         float dv = __half2float(vh.d[blk]) * exp_new;
-        uint2 vw = *reinterpret_cast<const uint2*>(&vh.qs[lane * 8]);
-        const int8_t* v8 = reinterpret_cast<const int8_t*>(&vw);
+        uint2 vw = *reinterpret_cast<const uint2*>(&vh.qs[q4_off]);
+        uint32_t v0 = (vw.x >> q4_shift) & 0x0f0f0f0fu;
+        uint32_t v1 = (vw.y >> q4_shift) & 0x0f0f0f0fu;
+        const uint8_t* vb0 = reinterpret_cast<const uint8_t*>(&v0);
+        const uint8_t* vb1 = reinterpret_cast<const uint8_t*>(&v1);
 
-        acc[0] = acc[0] * exp_old + dv * (float)v8[0];
-        acc[1] = acc[1] * exp_old + dv * (float)v8[1];
-        acc[2] = acc[2] * exp_old + dv * (float)v8[2];
-        acc[3] = acc[3] * exp_old + dv * (float)v8[3];
-        acc[4] = acc[4] * exp_old + dv * (float)v8[4];
-        acc[5] = acc[5] * exp_old + dv * (float)v8[5];
-        acc[6] = acc[6] * exp_old + dv * (float)v8[6];
-        acc[7] = acc[7] * exp_old + dv * (float)v8[7];
+        acc[0] = acc[0] * exp_old + dv * (float)((int)vb0[0] - 8);
+        acc[1] = acc[1] * exp_old + dv * (float)((int)vb0[1] - 8);
+        acc[2] = acc[2] * exp_old + dv * (float)((int)vb0[2] - 8);
+        acc[3] = acc[3] * exp_old + dv * (float)((int)vb0[3] - 8);
+        acc[4] = acc[4] * exp_old + dv * (float)((int)vb1[0] - 8);
+        acc[5] = acc[5] * exp_old + dv * (float)((int)vb1[1] - 8);
+        acc[6] = acc[6] * exp_old + dv * (float)((int)vb1[2] - 8);
+        acc[7] = acc[7] * exp_old + dv * (float)((int)vb1[3] - 8);
         l = l * exp_old + exp_new;
         m = m_new;
     }
@@ -932,15 +954,20 @@ __global__ void q4_gqa_prefill_batch_paged_kernel(const float* __restrict__ q_b,
     int cur_page = -1;
     const KvQ8Head* kp = nullptr;
     const KvQ8Head* vp = nullptr;
+    int q4_off = blk * 16 + (lane & 1) * 8;
+    int q4_shift = ((lane >> 1) & 1) << 2;
     for (int t = 0; t < n_kv_len; t++) {
         int pg = t >> 8;
         if (pg != cur_page) { cur_page = pg; kp = k_pages[pg]; vp = v_pages[pg]; }
         const KvQ8Head& kh = kp[(t & 255) * 2 + hkv];
         float dk = __half2float(kh.d[blk]);
-        uint2 kw = *reinterpret_cast<const uint2*>(&kh.qs[lane * 8]);
-        const int8_t* k8 = reinterpret_cast<const int8_t*>(&kw);
-        float prod = dk * (qv[0]*(float)k8[0] + qv[1]*(float)k8[1] + qv[2]*(float)k8[2] + qv[3]*(float)k8[3]
-                         + qv[4]*(float)k8[4] + qv[5]*(float)k8[5] + qv[6]*(float)k8[6] + qv[7]*(float)k8[7]);
+        uint2 kw = *reinterpret_cast<const uint2*>(&kh.qs[q4_off]);
+        uint32_t k0 = (kw.x >> q4_shift) & 0x0f0f0f0fu;
+        uint32_t k1 = (kw.y >> q4_shift) & 0x0f0f0f0fu;
+        const uint8_t* kb0 = reinterpret_cast<const uint8_t*>(&k0);
+        const uint8_t* kb1 = reinterpret_cast<const uint8_t*>(&k1);
+        float prod = dk * (qv[0]*(float)((int)kb0[0] - 8) + qv[1]*(float)((int)kb0[1] - 8) + qv[2]*(float)((int)kb0[2] - 8) + qv[3]*(float)((int)kb0[3] - 8)
+                         + qv[4]*(float)((int)kb1[0] - 8) + qv[5]*(float)((int)kb1[1] - 8) + qv[6]*(float)((int)kb1[2] - 8) + qv[7]*(float)((int)kb1[3] - 8));
         #pragma unroll
         for (int s = 16; s > 0; s >>= 1) prod += __shfl_down_sync(0xffffffff, prod, s);
         float score = __shfl_sync(0xffffffff, prod, 0) * scale;
@@ -949,12 +976,15 @@ __global__ void q4_gqa_prefill_batch_paged_kernel(const float* __restrict__ q_b,
         float exp_new = __expf(score - m_new);
         const KvQ8Head& vh = vp[(t & 255) * 2 + hkv];
         float dv = __half2float(vh.d[blk]) * exp_new;
-        uint2 vw = *reinterpret_cast<const uint2*>(&vh.qs[lane * 8]);
-        const int8_t* v8 = reinterpret_cast<const int8_t*>(&vw);
-        acc[0] = acc[0] * exp_old + dv * (float)v8[0]; acc[1] = acc[1] * exp_old + dv * (float)v8[1];
-        acc[2] = acc[2] * exp_old + dv * (float)v8[2]; acc[3] = acc[3] * exp_old + dv * (float)v8[3];
-        acc[4] = acc[4] * exp_old + dv * (float)v8[4]; acc[5] = acc[5] * exp_old + dv * (float)v8[5];
-        acc[6] = acc[6] * exp_old + dv * (float)v8[6]; acc[7] = acc[7] * exp_old + dv * (float)v8[7];
+        uint2 vw = *reinterpret_cast<const uint2*>(&vh.qs[q4_off]);
+        uint32_t v0 = (vw.x >> q4_shift) & 0x0f0f0f0fu;
+        uint32_t v1 = (vw.y >> q4_shift) & 0x0f0f0f0fu;
+        const uint8_t* vb0 = reinterpret_cast<const uint8_t*>(&v0);
+        const uint8_t* vb1 = reinterpret_cast<const uint8_t*>(&v1);
+        acc[0] = acc[0] * exp_old + dv * (float)((int)vb0[0] - 8); acc[1] = acc[1] * exp_old + dv * (float)((int)vb0[1] - 8);
+        acc[2] = acc[2] * exp_old + dv * (float)((int)vb0[2] - 8); acc[3] = acc[3] * exp_old + dv * (float)((int)vb0[3] - 8);
+        acc[4] = acc[4] * exp_old + dv * (float)((int)vb1[0] - 8); acc[5] = acc[5] * exp_old + dv * (float)((int)vb1[1] - 8);
+        acc[6] = acc[6] * exp_old + dv * (float)((int)vb1[2] - 8); acc[7] = acc[7] * exp_old + dv * (float)((int)vb1[3] - 8);
         l = l * exp_old + exp_new;
         m = m_new;
     }
@@ -998,15 +1028,20 @@ __global__ void q4_gqa_flashdecode_splitk_paged_kernel(const float* __restrict__
     int cur_page = -1;
     const KvQ8Head* kp = nullptr;
     const KvQ8Head* vp = nullptr;
+    int q4_off = blk * 16 + (lane & 1) * 8;
+    int q4_shift = ((lane >> 1) & 1) << 2;
     for (int t = t0; t < t1; t++) {
         int pg = t >> 8;
         if (pg != cur_page) { cur_page = pg; kp = k_pages[pg]; vp = v_pages[pg]; }
         const KvQ8Head& kh = kp[(t & 255) * 2 + hkv];
         float dk = __half2float(kh.d[blk]);
-        uint2 kw = *reinterpret_cast<const uint2*>(&kh.qs[lane * 8]);
-        const int8_t* k8 = reinterpret_cast<const int8_t*>(&kw);
-        float prod = dk * (qv[0]*(float)k8[0] + qv[1]*(float)k8[1] + qv[2]*(float)k8[2] + qv[3]*(float)k8[3]
-                         + qv[4]*(float)k8[4] + qv[5]*(float)k8[5] + qv[6]*(float)k8[6] + qv[7]*(float)k8[7]);
+        uint2 kw = *reinterpret_cast<const uint2*>(&kh.qs[q4_off]);
+        uint32_t k0 = (kw.x >> q4_shift) & 0x0f0f0f0fu;
+        uint32_t k1 = (kw.y >> q4_shift) & 0x0f0f0f0fu;
+        const uint8_t* kb0 = reinterpret_cast<const uint8_t*>(&k0);
+        const uint8_t* kb1 = reinterpret_cast<const uint8_t*>(&k1);
+        float prod = dk * (qv[0]*(float)((int)kb0[0] - 8) + qv[1]*(float)((int)kb0[1] - 8) + qv[2]*(float)((int)kb0[2] - 8) + qv[3]*(float)((int)kb0[3] - 8)
+                         + qv[4]*(float)((int)kb1[0] - 8) + qv[5]*(float)((int)kb1[1] - 8) + qv[6]*(float)((int)kb1[2] - 8) + qv[7]*(float)((int)kb1[3] - 8));
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) prod += __shfl_down_sync(0xffffffff, prod, off);
         float score = __shfl_sync(0xffffffff, prod, 0) * scale;
@@ -1015,12 +1050,15 @@ __global__ void q4_gqa_flashdecode_splitk_paged_kernel(const float* __restrict__
         float exp_new = __expf(score - m_new);
         const KvQ8Head& vh = vp[(t & 255) * 2 + hkv];
         float dv = __half2float(vh.d[blk]) * exp_new;
-        uint2 vw = *reinterpret_cast<const uint2*>(&vh.qs[lane * 8]);
-        const int8_t* v8 = reinterpret_cast<const int8_t*>(&vw);
-        acc[0] = acc[0] * exp_old + dv * (float)v8[0]; acc[1] = acc[1] * exp_old + dv * (float)v8[1];
-        acc[2] = acc[2] * exp_old + dv * (float)v8[2]; acc[3] = acc[3] * exp_old + dv * (float)v8[3];
-        acc[4] = acc[4] * exp_old + dv * (float)v8[4]; acc[5] = acc[5] * exp_old + dv * (float)v8[5];
-        acc[6] = acc[6] * exp_old + dv * (float)v8[6]; acc[7] = acc[7] * exp_old + dv * (float)v8[7];
+        uint2 vw = *reinterpret_cast<const uint2*>(&vh.qs[q4_off]);
+        uint32_t v0 = (vw.x >> q4_shift) & 0x0f0f0f0fu;
+        uint32_t v1 = (vw.y >> q4_shift) & 0x0f0f0f0fu;
+        const uint8_t* vb0 = reinterpret_cast<const uint8_t*>(&v0);
+        const uint8_t* vb1 = reinterpret_cast<const uint8_t*>(&v1);
+        acc[0] = acc[0] * exp_old + dv * (float)((int)vb0[0] - 8); acc[1] = acc[1] * exp_old + dv * (float)((int)vb0[1] - 8);
+        acc[2] = acc[2] * exp_old + dv * (float)((int)vb0[2] - 8); acc[3] = acc[3] * exp_old + dv * (float)((int)vb0[3] - 8);
+        acc[4] = acc[4] * exp_old + dv * (float)((int)vb1[0] - 8); acc[5] = acc[5] * exp_old + dv * (float)((int)vb1[1] - 8);
+        acc[6] = acc[6] * exp_old + dv * (float)((int)vb1[2] - 8); acc[7] = acc[7] * exp_old + dv * (float)((int)vb1[3] - 8);
         l = l * exp_old + exp_new;
         m = m_new;
     }
@@ -1064,16 +1102,21 @@ __global__ void q4_gqa_flashdecode_splitk_kernel(const float* __restrict__ q,
     float acc[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
     float m = -1e30f, l = 0.0f;
     const float scale = rsqrtf(256.0f);
+    int q4_off = blk * 16 + (lane & 1) * 8;
+    int q4_shift = ((lane >> 1) & 1) << 2;
 
     for (int t = t0; t < t1; t++) {
         size_t slot = (size_t)t * 2 + hkv;
         const KvQ8Head& kh = k_cache[slot];
         float dk = __half2float(kh.d[blk]);
-        uint2 kw = *reinterpret_cast<const uint2*>(&kh.qs[lane * 8]);
-        const int8_t* k8 = reinterpret_cast<const int8_t*>(&kw);
+        uint2 kw = *reinterpret_cast<const uint2*>(&kh.qs[q4_off]);
+        uint32_t k0 = (kw.x >> q4_shift) & 0x0f0f0f0fu;
+        uint32_t k1 = (kw.y >> q4_shift) & 0x0f0f0f0fu;
+        const uint8_t* kb0 = reinterpret_cast<const uint8_t*>(&k0);
+        const uint8_t* kb1 = reinterpret_cast<const uint8_t*>(&k1);
 
-        float prod = dk * (qv[0]*(float)k8[0] + qv[1]*(float)k8[1] + qv[2]*(float)k8[2] + qv[3]*(float)k8[3]
-                         + qv[4]*(float)k8[4] + qv[5]*(float)k8[5] + qv[6]*(float)k8[6] + qv[7]*(float)k8[7]);
+        float prod = dk * (qv[0]*(float)((int)kb0[0] - 8) + qv[1]*(float)((int)kb0[1] - 8) + qv[2]*(float)((int)kb0[2] - 8) + qv[3]*(float)((int)kb0[3] - 8)
+                         + qv[4]*(float)((int)kb1[0] - 8) + qv[5]*(float)((int)kb1[1] - 8) + qv[6]*(float)((int)kb1[2] - 8) + qv[7]*(float)((int)kb1[3] - 8));
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) prod += __shfl_down_sync(0xffffffff, prod, off);
         float score = __shfl_sync(0xffffffff, prod, 0) * scale;
@@ -1084,17 +1127,20 @@ __global__ void q4_gqa_flashdecode_splitk_kernel(const float* __restrict__ q,
 
         const KvQ8Head& vh = v_cache[slot];
         float dv = __half2float(vh.d[blk]) * exp_new;
-        uint2 vw = *reinterpret_cast<const uint2*>(&vh.qs[lane * 8]);
-        const int8_t* v8 = reinterpret_cast<const int8_t*>(&vw);
+        uint2 vw = *reinterpret_cast<const uint2*>(&vh.qs[q4_off]);
+        uint32_t v0 = (vw.x >> q4_shift) & 0x0f0f0f0fu;
+        uint32_t v1 = (vw.y >> q4_shift) & 0x0f0f0f0fu;
+        const uint8_t* vb0 = reinterpret_cast<const uint8_t*>(&v0);
+        const uint8_t* vb1 = reinterpret_cast<const uint8_t*>(&v1);
 
-        acc[0] = acc[0] * exp_old + dv * (float)v8[0];
-        acc[1] = acc[1] * exp_old + dv * (float)v8[1];
-        acc[2] = acc[2] * exp_old + dv * (float)v8[2];
-        acc[3] = acc[3] * exp_old + dv * (float)v8[3];
-        acc[4] = acc[4] * exp_old + dv * (float)v8[4];
-        acc[5] = acc[5] * exp_old + dv * (float)v8[5];
-        acc[6] = acc[6] * exp_old + dv * (float)v8[6];
-        acc[7] = acc[7] * exp_old + dv * (float)v8[7];
+        acc[0] = acc[0] * exp_old + dv * (float)((int)vb0[0] - 8);
+        acc[1] = acc[1] * exp_old + dv * (float)((int)vb0[1] - 8);
+        acc[2] = acc[2] * exp_old + dv * (float)((int)vb0[2] - 8);
+        acc[3] = acc[3] * exp_old + dv * (float)((int)vb0[3] - 8);
+        acc[4] = acc[4] * exp_old + dv * (float)((int)vb1[0] - 8);
+        acc[5] = acc[5] * exp_old + dv * (float)((int)vb1[1] - 8);
+        acc[6] = acc[6] * exp_old + dv * (float)((int)vb1[2] - 8);
+        acc[7] = acc[7] * exp_old + dv * (float)((int)vb1[3] - 8);
         l = l * exp_old + exp_new;
         m = m_new;
     }
@@ -1525,6 +1571,9 @@ struct TrueLayerPtrs {
     int         attn_k_type;
     int         attn_v_type;
     int         attn_output_type;
+    int         ffn_gate_shexp_type;
+    int         ffn_up_shexp_type;
+    int         ffn_down_shexp_type;
 };
 
 extern "C" int glicc_run_true_qwen4_e2e(const TrueLayerPtrs* layers, int n_layers,
@@ -1751,11 +1800,11 @@ extern "C" int glicc_run_true_qwen4_e2e(const TrueLayerPtrs* layers, int n_layer
                 iq4xs_gemv_v6_indirect_stream(L.ffn_down_exps, d_ti[d], k, (const int32_t*)d_xq512[d], d_xs512[d], d_ed[d], 2048, 512, st[d]);
                 q4_axpy_indirect_kernel<<<8, 256, 0, st[d]>>>(d_facc[d], d_ed[d], d_tw[d], k, 2048);
             }
-            q8_0_gemv_stream(L.ffn_gate_shexp, (const int32_t*)d_xq2k[d], d_xs2k[d], d_eg[d], 512, 2048, st[d]);
-            q8_0_gemv_stream(L.ffn_up_shexp,   (const int32_t*)d_xq2k[d], d_xs2k[d], d_eu[d], 512, 2048, st[d]);
+            dense_gemv_dispatch(L.ffn_gate_shexp_type, L.ffn_gate_shexp, d_mixed[d], (const int32_t*)d_xq2k[d], d_xs2k[d], d_eg[d], 512, 2048, st[d]);
+            dense_gemv_dispatch(L.ffn_up_shexp_type,   L.ffn_up_shexp,   d_mixed[d], (const int32_t*)d_xq2k[d], d_xs2k[d], d_eu[d], 512, 2048, st[d]);
             q4_swiglu_kernel<<<2, 256, 0, st[d]>>>(d_eg[d], d_eu[d], d_eg[d], 512);
             q8_1_quant_stream(d_eg[d], d_xq512[d], d_xs512[d], 512, st[d]);
-            q8_0_gemv_stream(L.ffn_down_shexp, (const int32_t*)d_xq512[d], d_xs512[d], d_ed[d], 2048, 512, st[d]);
+            dense_gemv_dispatch(L.ffn_down_shexp_type, L.ffn_down_shexp, d_eg[d], (const int32_t*)d_xq512[d], d_xs512[d], d_ed[d], 2048, 512, st[d]);
             q4_shexp_gated_add_kernel<<<1, 256, 0, st[d]>>>(d_facc[d], d_ed[d], (const float*)L.ffn_gate_inp_shexp, d_mixed[d]);
 
             q4_hc_combine_kernel<<<8, 256, 0, st[d]>>>(d_res[d], d_facc[d], d_lo[d] + 256);
@@ -2342,11 +2391,11 @@ static void glicc_engine_capture_graphs(GliccEngine* E) {
         q8_1_quant_stream(E->d_eg[d], E->d_xq512[d], E->d_xs512[d], 4096, E->st[d]);
         moe_gemv_top8_dispatch(L.ffn_down_exps_type, L.ffn_down_exps, E->d_ti[d], (const int32_t*)E->d_xq512[d], E->d_xs512[d], E->d_ed[d], 2048, 512, 1, E->st[d]);
         q4_top8_reduce_kernel<<<8, 256, 0, E->st[d]>>>(E->d_facc[d], E->d_ed[d], E->d_tw[d]);
-        q8_0_gemv_stream(L.ffn_gate_shexp, (const int32_t*)E->d_xq2k[d], E->d_xs2k[d], E->d_eg[d], 512, 2048, E->st[d]);
-        q8_0_gemv_stream(L.ffn_up_shexp,   (const int32_t*)E->d_xq2k[d], E->d_xs2k[d], E->d_eu[d], 512, 2048, E->st[d]);
+        dense_gemv_dispatch(L.ffn_gate_shexp_type, L.ffn_gate_shexp, E->d_mixed[d], (const int32_t*)E->d_xq2k[d], E->d_xs2k[d], E->d_eg[d], 512, 2048, E->st[d]);
+        dense_gemv_dispatch(L.ffn_up_shexp_type,   L.ffn_up_shexp,   E->d_mixed[d], (const int32_t*)E->d_xq2k[d], E->d_xs2k[d], E->d_eu[d], 512, 2048, E->st[d]);
         q4_swiglu_kernel<<<2, 256, 0, E->st[d]>>>(E->d_eg[d], E->d_eu[d], E->d_eg[d], 512);
         q8_1_quant_stream(E->d_eg[d], E->d_xq512[d], E->d_xs512[d], 512, E->st[d]);
-        q8_0_gemv_stream(L.ffn_down_shexp, (const int32_t*)E->d_xq512[d], E->d_xs512[d], E->d_ed[d], 2048, 512, E->st[d]);
+        dense_gemv_dispatch(L.ffn_down_shexp_type, L.ffn_down_shexp, E->d_eg[d], (const int32_t*)E->d_xq512[d], E->d_xs512[d], E->d_ed[d], 2048, 512, E->st[d]);
         q4_shexp_gated_add_kernel<<<1, 256, 0, E->st[d]>>>(E->d_facc[d], E->d_ed[d], (const float*)L.ffn_gate_inp_shexp, E->d_mixed[d]);
         q4_hc_combine_kernel<<<8, 256, 0, E->st[d]>>>(E->d_res[d], E->d_facc[d], E->d_lo[d] + 256);
     }
@@ -2428,11 +2477,11 @@ static void glicc_engine_capture_graphs(GliccEngine* E) {
         q8_1_quant_stream(E->d_eg[d], E->d_xq512[d], E->d_xs512[d], 4096, E->st[d]);
         moe_gemv_top8_dispatch(L.ffn_down_exps_type, L.ffn_down_exps, E->d_ti[d], (const int32_t*)E->d_xq512[d], E->d_xs512[d], E->d_ed[d], 2048, 512, 1, E->st[d]);
         q4_top8_reduce_kernel<<<8, 256, 0, E->st[d]>>>(E->d_facc[d], E->d_ed[d], E->d_tw[d]);
-        q8_0_gemv_stream(L.ffn_gate_shexp, (const int32_t*)E->d_xq2k[d], E->d_xs2k[d], E->d_eg[d], 512, 2048, E->st[d]);
-        q8_0_gemv_stream(L.ffn_up_shexp,   (const int32_t*)E->d_xq2k[d], E->d_xs2k[d], E->d_eu[d], 512, 2048, E->st[d]);
+        dense_gemv_dispatch(L.ffn_gate_shexp_type, L.ffn_gate_shexp, E->d_mixed[d], (const int32_t*)E->d_xq2k[d], E->d_xs2k[d], E->d_eg[d], 512, 2048, E->st[d]);
+        dense_gemv_dispatch(L.ffn_up_shexp_type,   L.ffn_up_shexp,   E->d_mixed[d], (const int32_t*)E->d_xq2k[d], E->d_xs2k[d], E->d_eu[d], 512, 2048, E->st[d]);
         q4_swiglu_kernel<<<2, 256, 0, E->st[d]>>>(E->d_eg[d], E->d_eu[d], E->d_eg[d], 512);
         q8_1_quant_stream(E->d_eg[d], E->d_xq512[d], E->d_xs512[d], 512, E->st[d]);
-        q8_0_gemv_stream(L.ffn_down_shexp, (const int32_t*)E->d_xq512[d], E->d_xs512[d], E->d_ed[d], 2048, 512, E->st[d]);
+        dense_gemv_dispatch(L.ffn_down_shexp_type, L.ffn_down_shexp, E->d_eg[d], (const int32_t*)E->d_xq512[d], E->d_xs512[d], E->d_ed[d], 2048, 512, E->st[d]);
         q4_shexp_gated_add_kernel<<<1, 256, 0, E->st[d]>>>(E->d_facc[d], E->d_ed[d], (const float*)L.ffn_gate_inp_shexp, E->d_mixed[d]);
         q4_hc_combine_kernel<<<8, 256, 0, E->st[d]>>>(E->d_res[d], E->d_facc[d], E->d_lo[d] + 256);
     }
@@ -2604,10 +2653,10 @@ static void glicc_engine_prefill_chunk(GliccEngine* E, const int32_t* tokens, in
 
         // D. MoE (Top-8 per token) + Batched Shared Expert (Q8_0!)
         if (B >= 8) {
-            q8_0_gemm_cublas_stream(d, L.ffn_gate_shexp, E->b_mixed[d], E->b_eg[d], 512, 2048, B, E->st[d]);
-            q8_0_gemm_cublas_stream(d, L.ffn_up_shexp, E->b_mixed[d], E->b_eu[d], 512, 2048, B, E->st[d]);
+            dense_gemm_cublas_stream(d, L.ffn_gate_shexp_type, L.ffn_gate_shexp, E->b_mixed[d], E->b_eg[d], 512, 2048, B, E->st[d]);
+            dense_gemm_cublas_stream(d, L.ffn_up_shexp_type,   L.ffn_up_shexp,   E->b_mixed[d], E->b_eu[d], 512, 2048, B, E->st[d]);
             q4_swiglu_kernel<<<(B*512 + 255)/256, 256, 0, E->st[d]>>>(E->b_eg[d], E->b_eu[d], E->b_eg[d], B * 512);
-            q8_0_gemm_cublas_stream(d, L.ffn_down_shexp, E->b_eg[d], E->b_ed[d], 2048, 512, B, E->st[d]);
+            dense_gemm_cublas_stream(d, L.ffn_down_shexp_type, L.ffn_down_shexp, E->b_eg[d], E->b_ed[d], 2048, 512, B, E->st[d]);
 
             q4_f32_gemm_router_batch_kernel<<<dim3(256, B), 256, 0, E->st[d]>>>((const float*)L.ffn_gate_inp, E->b_mixed[d], E->b_lo_pack[d], B);
             q4_top8_batch_kernel<<<B, 256, 0, E->st[d]>>>(E->b_lo_pack[d], E->b_ti[d], E->b_tw[d], B);
@@ -2620,11 +2669,11 @@ static void glicc_engine_prefill_chunk(GliccEngine* E, const int32_t* tokens, in
             q4_moe_shexp_hc_combine_batch_kernel<<<dim3(8, B), 256, 0, E->st[d]>>>(E->b_res[d], E->b_med[d], E->b_tw[d], E->b_ed[d], E->b_sgate[d], E->b_lo[d], B);
         } else {
             q8_1_quant_stream(E->b_mixed[d], E->b_xq2k[d], E->b_xs2k[d], B * 2048, E->st[d]);
-            q8_0_gemm_batch_stream(L.ffn_gate_shexp, (const int32_t*)E->b_xq2k[d], E->b_xs2k[d], E->b_eg[d], 512, 2048, B, E->st[d]);
-            q8_0_gemm_batch_stream(L.ffn_up_shexp, (const int32_t*)E->b_xq2k[d], E->b_xs2k[d], E->b_eu[d], 512, 2048, B, E->st[d]);
+            dense_gemm_dispatch(d, L.ffn_gate_shexp_type, L.ffn_gate_shexp, E->b_mixed[d], (const int32_t*)E->b_xq2k[d], E->b_xs2k[d], E->b_eg[d], 512, 2048, B, E->st[d]);
+            dense_gemm_dispatch(d, L.ffn_up_shexp_type,   L.ffn_up_shexp,   E->b_mixed[d], (const int32_t*)E->b_xq2k[d], E->b_xs2k[d], E->b_eu[d], 512, 2048, B, E->st[d]);
             q4_swiglu_kernel<<<(B*512 + 255)/256, 256, 0, E->st[d]>>>(E->b_eg[d], E->b_eu[d], E->b_eg[d], B * 512);
             q8_1_quant_stream(E->b_eg[d], E->b_xq512[d], E->b_xs512[d], B * 512, E->st[d]);
-            q8_0_gemm_batch_stream(L.ffn_down_shexp, (const int32_t*)E->b_xq512[d], E->b_xs512[d], E->b_ed[d], 2048, 512, B, E->st[d]);
+            dense_gemm_dispatch(d, L.ffn_down_shexp_type, L.ffn_down_shexp, E->b_eg[d], (const int32_t*)E->b_xq512[d], E->b_xs512[d], E->b_ed[d], 2048, 512, B, E->st[d]);
             for (int t = 0; t < B; t++) {
                 q4_f32_gemv_kernel<<<256, 256, 0, E->st[d]>>>((const float*)L.ffn_gate_inp, E->b_mixed[d] + t*2048, E->d_rlog[d], 256, 2048);
                 q4_top8_kernel<<<1, 256, 0, E->st[d]>>>(E->d_rlog[d], E->b_ti[d] + t*8, E->b_tw[d] + t*8);
@@ -2760,10 +2809,10 @@ static void glicc_engine_prefill_stage_dev(GliccEngine* E, int d, int B, float* 
 
         // D. MoE + Shared Expert
         if (B >= 8) {
-            q8_0_gemm_cublas_stream(d, L.ffn_gate_shexp, E->b_mixed[d], E->b_eg[d], 512, 2048, B, E->st[d]);
-            q8_0_gemm_cublas_stream(d, L.ffn_up_shexp, E->b_mixed[d], E->b_eu[d], 512, 2048, B, E->st[d]);
+            dense_gemm_cublas_stream(d, L.ffn_gate_shexp_type, L.ffn_gate_shexp, E->b_mixed[d], E->b_eg[d], 512, 2048, B, E->st[d]);
+            dense_gemm_cublas_stream(d, L.ffn_up_shexp_type,   L.ffn_up_shexp,   E->b_mixed[d], E->b_eu[d], 512, 2048, B, E->st[d]);
             q4_swiglu_kernel<<<(B*512 + 255)/256, 256, 0, E->st[d]>>>(E->b_eg[d], E->b_eu[d], E->b_eg[d], B * 512);
-            q8_0_gemm_cublas_stream(d, L.ffn_down_shexp, E->b_eg[d], E->b_ed[d], 2048, 512, B, E->st[d]);
+            dense_gemm_cublas_stream(d, L.ffn_down_shexp_type, L.ffn_down_shexp, E->b_eg[d], E->b_ed[d], 2048, 512, B, E->st[d]);
             q4_f32_gemm_router_batch_kernel<<<dim3(256, B), 256, 0, E->st[d]>>>((const float*)L.ffn_gate_inp, E->b_mixed[d], E->b_lo_pack[d], B);
             q4_top8_batch_kernel<<<B, 256, 0, E->st[d]>>>(E->b_lo_pack[d], E->b_ti[d], E->b_tw[d], B);
             moe_group_by_expert_stream(E->b_ti[d], B, E->b_ecnt[d], E->b_eoff[d], E->b_stk[d], E->st[d]);
@@ -2775,11 +2824,11 @@ static void glicc_engine_prefill_stage_dev(GliccEngine* E, int d, int B, float* 
             q4_moe_shexp_hc_combine_batch_kernel<<<dim3(8, B), 256, 0, E->st[d]>>>(res_buf, E->b_med[d], E->b_tw[d], E->b_ed[d], E->b_sgate[d], E->b_lo[d], B);
         } else {
             q8_1_quant_stream(E->b_mixed[d], E->b_xq2k[d], E->b_xs2k[d], B * 2048, E->st[d]);
-            q8_0_gemm_batch_stream(L.ffn_gate_shexp, (const int32_t*)E->b_xq2k[d], E->b_xs2k[d], E->b_eg[d], 512, 2048, B, E->st[d]);
-            q8_0_gemm_batch_stream(L.ffn_up_shexp, (const int32_t*)E->b_xq2k[d], E->b_xs2k[d], E->b_eu[d], 512, 2048, B, E->st[d]);
+            dense_gemm_dispatch(d, L.ffn_gate_shexp_type, L.ffn_gate_shexp, E->b_mixed[d], (const int32_t*)E->b_xq2k[d], E->b_xs2k[d], E->b_eg[d], 512, 2048, B, E->st[d]);
+            dense_gemm_dispatch(d, L.ffn_up_shexp_type,   L.ffn_up_shexp,   E->b_mixed[d], (const int32_t*)E->b_xq2k[d], E->b_xs2k[d], E->b_eu[d], 512, 2048, B, E->st[d]);
             q4_swiglu_kernel<<<(B*512 + 255)/256, 256, 0, E->st[d]>>>(E->b_eg[d], E->b_eu[d], E->b_eg[d], B * 512);
             q8_1_quant_stream(E->b_eg[d], E->b_xq512[d], E->b_xs512[d], B * 512, E->st[d]);
-            q8_0_gemm_batch_stream(L.ffn_down_shexp, (const int32_t*)E->b_xq512[d], E->b_xs512[d], E->b_ed[d], 2048, 512, B, E->st[d]);
+            dense_gemm_dispatch(d, L.ffn_down_shexp_type, L.ffn_down_shexp, E->b_eg[d], (const int32_t*)E->b_xq512[d], E->b_xs512[d], E->b_ed[d], 2048, 512, B, E->st[d]);
             for (int t = 0; t < B; t++) {
                 q4_f32_gemv_kernel<<<256, 256, 0, E->st[d]>>>((const float*)L.ffn_gate_inp, E->b_mixed[d] + t*2048, E->d_rlog[d], 256, 2048);
                 q4_top8_kernel<<<1, 256, 0, E->st[d]>>>(E->d_rlog[d], E->b_ti[d] + t*8, E->b_tw[d] + t*8);

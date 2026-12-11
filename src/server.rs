@@ -483,6 +483,9 @@ fn render_qwen4_chatml(req: &Value) -> String {
         if !exact_dup && last_four.len() >= 3 {
             let mut counts: std::collections::HashMap<(String, String), usize> = std::collections::HashMap::new();
             for (n, a) in &last_four {
+                if n == "write" || n == "edit" {
+                    continue;
+                }
                 let prefix: String = a.chars().take(32).collect();
                 let c = counts.entry((n.clone(), prefix)).or_insert(0);
                 *c += 1;
@@ -492,12 +495,15 @@ fn render_qwen4_chatml(req: &Value) -> String {
                 }
             }
         }
-        if exact_dup {
+        let last_is_user = messages.and_then(|v| v.last()).and_then(|m| m.get("role")).and_then(|r| r.as_str()) == Some("user");
+        if !last_is_user && exact_dup {
             println!("[ToolLoopGuard] Repeated tool_call detected: name={}, injected loop-break nudge", last_four[0].0);
             prompt.push_str("<|im_start|>user\n[System: You already called that exact tool with the same arguments twice and it did not advance the task. Do NOT repeat that tool call — proceed directly to writing the final answer/code.]<|im_end|>\n");
-        } else if let Some((name, count)) = near_dup {
-            println!("[ToolLoopGuard] Near-duplicate tool loop detected (count={count}, name={name}), breaking loop");
-            prompt.push_str("<|im_start|>user\n[System: You already called that tool with nearly identical arguments 3+ times. Stop calling tools now and immediately output the complete final answer/code.]<|im_end|>\n");
+        } else if !last_is_user {
+            if let Some((name, count)) = near_dup {
+                println!("[ToolLoopGuard] Near-duplicate tool loop detected (count={count}, name={name}), breaking loop");
+                prompt.push_str("<|im_start|>user\n[System: You already called that tool with nearly identical arguments 3+ times. Stop calling tools now and immediately output the complete final answer/code.]<|im_end|>\n");
+            }
         }
     }
 
@@ -511,6 +517,12 @@ fn strip_think(text: &str) -> String {
     } else {
         text.to_string()
     }
+}
+
+/// Escape a string for insertion inside an already-open JSON string literal (RFC 8259 exact).
+fn json_escape_inner(s: &str) -> String {
+    let quoted = serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string());
+    quoted[1..quoted.len() - 1].to_string()
 }
 
 /// Find `<function=`, `<fuction=`, `<func=`, or `<fn=` tag and return (start_idx, prefix_len).
@@ -857,10 +869,26 @@ where
                 has_tools
             );
 
-            // BUG-2 fix: send SSE headers + immediate first event BEFORE acquiring engine_lock
+            // BUG-2 fix: send SSE headers + immediate first role chunk BEFORE acquiring engine_lock
             if is_stream {
                 let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
                 if stream.write_all(hdr.as_bytes()).is_err() {
+                    return;
+                }
+                let created = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                if !send_sse_chunk(
+                    &mut stream,
+                    &json!({
+                        "id": "glicc-1",
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": "qwen4-35b-a3b",
+                        "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": null}]
+                    }),
+                ) {
                     return;
                 }
                 if !send_sse_chunk(
@@ -910,6 +938,12 @@ where
                 let mut in_tool = false;
                 let mut bare_function = false;
                 let mut sent_tool_hdr = false;
+                let mut stream_pos: usize = 0;
+                let mut in_param = false;
+                let mut param_count: usize = 0;
+                let mut streamed_args_started = false;
+                let mut streamed_args_closed = false;
+                let mut streamed_tool_name = String::new();
                 let mut pending = String::new();
                 let mut tool_buf = String::new();
                 let mut ttft_ms: f64 = 0.0;
@@ -944,8 +978,21 @@ where
                     }
                     if in_tool {
                         tool_buf.push_str(piece);
-                        // Emit real tool_calls[0] header as soon as <function=NAME> closes so omp's
-                        // 300s "waiting for first event" timer is satisfied immediately!
+                        if last_ev.elapsed() >= std::time::Duration::from_secs(2) {
+                            if !send_sse_chunk(
+                                &mut stream,
+                                &json!({
+                                    "id": "glicc-1",
+                                    "object": "chat.completion.chunk",
+                                    "model": "qwen4-35b-a3b",
+                                    "choices": [{"index": 0, "delta": {}, "finish_reason": null}]
+                                }),
+                            ) {
+                                return false;
+                            }
+                            last_ev = std::time::Instant::now();
+                        }
+                        // Emit real tool_calls[0] header with opening "{" as soon as <function=NAME> closes
                         if !sent_tool_hdr {
                             if let Some((fs, flen)) = find_func_tag(&tool_buf) {
                                 let after = &tool_buf[fs + flen..];
@@ -964,7 +1011,7 @@ where
                                                             "index": 0,
                                                             "id": next_tool_call_id(),
                                                             "type": "function",
-                                                            "function": {"name": fname, "arguments": ""}
+                                                            "function": {"name": fname, "arguments": "{"}
                                                         }]
                                                     },
                                                     "finish_reason": null
@@ -974,9 +1021,83 @@ where
                                             return false;
                                         }
                                         sent_tool_hdr = true;
+                                        streamed_args_started = true;
+                                        streamed_tool_name = fname;
+                                        stream_pos = fs + flen + gt + 1;
                                         last_ev = std::time::Instant::now();
                                     }
                                 }
+                            }
+                        }
+                        // Incrementally stream <parameter=KEY>VALUE</parameter> as JSON argument deltas!
+                        if sent_tool_hdr && !streamed_args_closed {
+                            let mut arg_delta = String::new();
+                            loop {
+                                let rem = &tool_buf[stream_pos..];
+                                if !in_param {
+                                    if let Some(ps) = rem.find("<parameter=") {
+                                        let pa = &rem[ps + 11..];
+                                        if let Some(pgt) = pa.find('>') {
+                                            let pname = pa[..pgt].trim();
+                                            if param_count > 0 { arg_delta.push(','); }
+                                            arg_delta.push('"');
+                                            arg_delta.push_str(&json_escape_inner(pname));
+                                            arg_delta.push_str("\":\"");
+                                            param_count += 1;
+                                            in_param = true;
+                                            stream_pos += ps + 11 + pgt + 1;
+                                            if tool_buf[stream_pos..].starts_with('\n') {
+                                                stream_pos += 1;
+                                            }
+                                            continue;
+                                        }
+                                        break;
+                                    } else if rem.contains("</function>") || rem.contains("</tool_call>") || rem.contains("</tool_use_block>") {
+                                        arg_delta.push('}');
+                                        streamed_args_closed = true;
+                                        break;
+                                    } else {
+                                        break;
+                                    }
+                                } else {
+                                    if let Some(pe) = rem.find("</parameter>") {
+                                        let val = rem[..pe].strip_suffix('\n').unwrap_or(&rem[..pe]);
+                                        arg_delta.push_str(&json_escape_inner(val));
+                                        arg_delta.push('"');
+                                        stream_pos += pe + 12;
+                                        in_param = false;
+                                        continue;
+                                    } else if rem.len() > 24 {
+                                        let mut cut = rem.len() - 16;
+                                        while cut > 0 && !rem.is_char_boundary(cut) { cut -= 1; }
+                                        if cut > 0 {
+                                            arg_delta.push_str(&json_escape_inner(&rem[..cut]));
+                                            stream_pos += cut;
+                                        }
+                                        break;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            }
+                            if !arg_delta.is_empty() {
+                                if !send_sse_chunk(
+                                    &mut stream,
+                                    &json!({
+                                        "id": "glicc-1",
+                                        "object": "chat.completion.chunk",
+                                        "model": "qwen4-35b-a3b",
+                                        "choices": [{
+                                            "index": 0,
+                                            "delta": { "tool_calls": [{ "index": 0, "function": { "arguments": arg_delta } }] },
+                                            "finish_reason": null
+                                        }]
+                                    }),
+                                ) {
+                                    println!("[glicc-serve] ABORTED in_tool generation (client disconnected)");
+                                    return false;
+                                }
+                                last_ev = std::time::Instant::now();
                             }
                         }
                         if tool_buf.contains("</tool_call>")
@@ -1071,27 +1192,19 @@ where
 
                 let mut finish_reason = "stop";
                 if in_tool {
-                    let calls: Vec<(String, String)> = parse_all_tool_calls(&tool_buf)
-                        .into_iter()
-                        .filter_map(|(n, a)| sanitize_tool_name(&n, &declared_tools).map(|ok_n| (ok_n, a)))
-                        .collect();
-                    if !calls.is_empty() {
-                        finish_reason = "tool_calls";
-                        for (idx, (fn_name, fn_args)) in calls.iter().enumerate() {
-                            println!("[glicc-serve] TOOL_CALL[{idx}] name={fn_name} args_len={} head={:?}", fn_args.len(), &fn_args[..fn_args.len().min(120)]);
-                            let tc_obj = if idx == 0 && sent_tool_hdr {
-                                json!({
-                                    "index": 0,
-                                    "function": {"arguments": fn_args}
-                                })
-                            } else {
-                                json!({
-                                    "index": idx,
-                                    "id": next_tool_call_id(),
-                                    "type": "function",
-                                    "function": {"name": fn_name, "arguments": fn_args}
-                                })
-                            };
+                    if streamed_args_started {
+                        let mut tail_delta = String::new();
+                        if in_param {
+                            let rem = &tool_buf[stream_pos..];
+                            let val = rem.split("</parameter>").next().unwrap_or(rem);
+                            let val = val.strip_suffix('\n').unwrap_or(val);
+                            tail_delta.push_str(&json_escape_inner(val));
+                            tail_delta.push('"');
+                        }
+                        if !streamed_args_closed {
+                            tail_delta.push('}');
+                        }
+                        if !tail_delta.is_empty() {
                             let _ = send_sse_chunk(
                                 &mut stream,
                                 &json!({
@@ -1100,14 +1213,46 @@ where
                                     "model": "qwen4-35b-a3b",
                                     "choices": [{
                                         "index": 0,
-                                        "delta": { "tool_calls": [tc_obj] },
+                                        "delta": { "tool_calls": [{ "index": 0, "function": { "arguments": tail_delta } }] },
                                         "finish_reason": null
                                     }]
                                 }),
                             );
                         }
+                        println!("[glicc-serve] TOOL_CALL[0] (streamed) name={streamed_tool_name} raw_len={}", tool_buf.len());
+                        finish_reason = "tool_calls";
                     } else {
-                        let _ = send_sse_content(&mut stream, &mut sent_role, &tool_buf);
+                        let calls: Vec<(String, String)> = parse_all_tool_calls(&tool_buf)
+                            .into_iter()
+                            .filter_map(|(n, a)| sanitize_tool_name(&n, &declared_tools).map(|ok_n| (ok_n, a)))
+                            .collect();
+                        if !calls.is_empty() {
+                            finish_reason = "tool_calls";
+                            for (idx, (fn_name, fn_args)) in calls.iter().enumerate() {
+                                println!("[glicc-serve] TOOL_CALL[{idx}] name={fn_name} args_len={} head={:?}", fn_args.len(), &fn_args[..fn_args.len().min(120)]);
+                                let tc_obj = json!({
+                                    "index": idx,
+                                    "id": next_tool_call_id(),
+                                    "type": "function",
+                                    "function": {"name": fn_name, "arguments": fn_args}
+                                });
+                                let _ = send_sse_chunk(
+                                    &mut stream,
+                                    &json!({
+                                        "id": "glicc-1",
+                                        "object": "chat.completion.chunk",
+                                        "model": "qwen4-35b-a3b",
+                                        "choices": [{
+                                            "index": 0,
+                                            "delta": { "tool_calls": [tc_obj] },
+                                            "finish_reason": null
+                                        }]
+                                    }),
+                                );
+                            }
+                        } else {
+                            let _ = send_sse_content(&mut stream, &mut sent_role, &tool_buf);
+                        }
                     }
                 }
 

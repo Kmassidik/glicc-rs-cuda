@@ -748,7 +748,7 @@ __global__ void iq_gemv_sm86_top8_kernel(
     int tk     = blockIdx.y;
     int exp_id = d_exp_idx[tk];
     const BlockT* W = W_base + (size_t)exp_id * (size_t)rows * (size_t)nb_per_row;
-    int x_idx = (x_stride_mode == 1) ? tk : ((x_stride_mode == 0) ? 0 : (tk >> 3));
+    int x_idx = (x_stride_mode == 1) ? tk : (tk >> 3);
     const int32_t* x_q8     = x_q8_base     + (size_t)x_idx * (size_t)nb_per_row * 64;
     const float*   x_scales = x_scales_base + (size_t)x_idx * (size_t)nb_per_row * 8;
     float* y = y_base + (size_t)tk * (size_t)rows;
