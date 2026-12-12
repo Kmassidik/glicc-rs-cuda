@@ -120,6 +120,12 @@ extern "C" {
 
     fn glicc_engine_attach_mtp(engine: *mut c_void, mtp: *const MtpPtrs);
 
+    fn glicc_engine_set_vision(
+        engine: *mut c_void,
+        embd_f32: *const f32,
+        start_pos: i32,
+        n_tokens: i32,
+    );
     fn glicc_engine_set_sampling(
         engine: *mut c_void,
         temperature: f32, top_p: f32, top_k: i32, presence_penalty: f32, seed: u64,
@@ -381,7 +387,20 @@ fn main() {
         let mut ctx = StreamCtx { tok: &tok, on_piece, all_ids: Vec::new(), recent: Vec::new(), utf8_buf: Vec::new(), in_think: false, think_toks: 0 };
         let mut out_n: i32 = 0;
         let mut tps = 0.0f64;
+        let image_pad_id = tok.encode_greedy("<|image_pad|>").first().copied().unwrap_or(0) as i32;
+        let vis_start: i32 = if sp.vision_n_tokens > 0 && sp.vision_embd.is_some() {
+            prompt_i32.iter().position(|&id| id == image_pad_id).map(|p| p as i32).unwrap_or(-1)
+        } else {
+            -1
+        };
         unsafe {
+            if vis_start >= 0 {
+                if let Some(ref vemb) = sp.vision_embd {
+                    glicc_engine_set_vision(eng.0, vemb.as_ptr(), vis_start, sp.vision_n_tokens as i32);
+                }
+            } else {
+                glicc_engine_set_vision(eng.0, std::ptr::null(), -1, 0);
+            }
             glicc_engine_set_sampling(eng.0, sp.temperature, sp.top_p, sp.top_k, sp.presence_penalty, sp.seed);
             glicc_engine_generate(
                 eng.0,
@@ -390,6 +409,9 @@ fn main() {
                 Some(rust_token_cb), &mut ctx as *mut StreamCtx as *mut c_void,
                 &mut out_n, &mut tps,
             );
+            if vis_start >= 0 {
+                glicc_engine_set_vision(eng.0, std::ptr::null(), -1, 0);
+            }
         }
         (tok.decode(&ctx.all_ids), prompt_i32.len(), out_n as usize, tps)
     };

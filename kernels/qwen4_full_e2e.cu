@@ -66,6 +66,41 @@ extern "C" void dense_gemm_cublas_stream(int dev, int ggml_type, const void* W, 
 extern "C" void dense_gemm_small_batch_stream(int ggml_type, const void* W, const int32_t* xq, const float* xs, float* y, int rows, int cols, int B, cudaStream_t st);
 __global__ void q4_bf16_gemv_kernel(const __nv_bfloat16* __restrict__ W, const float* __restrict__ x, float* __restrict__ y, int rows, int cols);
 
+extern "C" void iq3_s_moe_fused_gate_up_swiglu_q8_b2_stream(const void* W_gate, const void* W_up, const int32_t* d_exp_idx, const int32_t* xq, const float* xs, int8_t* out_xq, float* out_xs, int rows, int cols, cudaStream_t st);
+extern "C" void iq2_s_moe_fused_gate_up_swiglu_q8_b2_stream(const void* W_gate, const void* W_up, const int32_t* d_exp_idx, const int32_t* xq, const float* xs, int8_t* out_xq, float* out_xs, int rows, int cols, cudaStream_t st);
+extern "C" void iq3_xxs_moe_fused_gate_up_swiglu_q8_b2_stream(const void* W_gate, const void* W_up, const int32_t* d_exp_idx, const int32_t* xq, const float* xs, int8_t* out_xq, float* out_xs, int rows, int cols, cudaStream_t st);
+
+__global__ void q4_f32_gemv_router_b2_kernel(const float* __restrict__ W, const float* __restrict__ x, float* __restrict__ y) {
+    int r = blockIdx.x; // 0..255
+    const float* wr = W + (size_t)r * 2048;
+    const float* x0 = x;
+    const float* x1 = x + 2048;
+    float s0 = 0.0f, s1 = 0.0f;
+    for (int i = threadIdx.x; i < 512; i += 128) {
+        float4 wv = reinterpret_cast<const float4*>(wr)[i];
+        float4 a0 = reinterpret_cast<const float4*>(x0)[i];
+        float4 a1 = reinterpret_cast<const float4*>(x1)[i];
+        s0 += wv.x*a0.x + wv.y*a0.y + wv.z*a0.z + wv.w*a0.w;
+        s1 += wv.x*a1.x + wv.y*a1.y + wv.z*a1.z + wv.w*a1.w;
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        s0 += __shfl_down_sync(0xffffffff, s0, off);
+        s1 += __shfl_down_sync(0xffffffff, s1, off);
+    }
+    __shared__ float sm0[4], sm1[4];
+    int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (lane == 0) { sm0[wid] = s0; sm1[wid] = s1; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        y[r]       = sm0[0] + sm0[1] + sm0[2] + sm0[3];
+        y[256 + r] = sm1[0] + sm1[1] + sm1[2] + sm1[3];
+    }
+}
+
+extern "C" void iq3_s_moe_fused_gate_up_swiglu_q8_b4_stream(const void* W_gate, const void* W_up, const int32_t* d_exp_idx, const int32_t* xq, const float* xs, int8_t* out_xq, float* out_xs, int rows, int cols, cudaStream_t st);
+extern "C" void iq2_s_moe_fused_gate_up_swiglu_q8_b4_stream(const void* W_gate, const void* W_up, const int32_t* d_exp_idx, const int32_t* xq, const float* xs, int8_t* out_xq, float* out_xs, int rows, int cols, cudaStream_t st);
+extern "C" void iq3_xxs_moe_fused_gate_up_swiglu_q8_b4_stream(const void* W_gate, const void* W_up, const int32_t* d_exp_idx, const int32_t* xq, const float* xs, int8_t* out_xq, float* out_xs, int rows, int cols, cudaStream_t st);
+
 static inline void dense_gemv_dispatch(int ggml_type, const void* W, const float* x_f32,
                                        const int32_t* xq, const float* xs, float* y,
                                        int rows, int cols, cudaStream_t st) {
@@ -315,6 +350,202 @@ __global__ void q4_l2_norm_heads_kernel(float* __restrict__ qk, int n_heads, int
 
 // Exact DeltaNet recurrence: 32 blocks (one per V head h=0..31), 128 threads (one per col j=0..127 of S[i, j])
 // S layout: S[h, i, j] where i=0..127 (K dim), j=0..127 (V dim)
+
+// ---- Phase 2: Fused B=2 Conv1D+SiLU+Snap & Fused B=2 DeltaNet+Snap+GatedRMSNorm ----
+__global__ void q4_ssm_conv1d_silu_b2_snap_kernel(
+    const float* __restrict__ qkv_b,      // [2, 12288]
+    float* __restrict__ hist,             // [3, 8192]
+    float* __restrict__ hist_snap,        // [3, 8192] (optional, may be null)
+    const float* __restrict__ w,          // [8192, 4]
+    float* __restrict__ out_b)            // [2, 8192]
+{
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= 8192) return;
+    float w0 = w[c * 4 + 0], w1 = w[c * 4 + 1], w2 = w[c * 4 + 2], w3 = w[c * 4 + 3];
+    float h0 = hist[0 * 8192 + c];
+    float h1 = hist[1 * 8192 + c];
+    float h2 = hist[2 * 8192 + c];
+
+    // t = 0
+    float x0 = qkv_b[0 * 12288 + c];
+    float s0 = h0 * w0 + h1 * w1 + h2 * w2 + x0 * w3;
+    out_b[0 * 8192 + c] = s0 / (1.0f + expf(-s0));
+    h0 = h1; h1 = h2; h2 = x0;
+    if (hist_snap) {
+        hist_snap[0 * 8192 + c] = h0;
+        hist_snap[1 * 8192 + c] = h1;
+        hist_snap[2 * 8192 + c] = h2;
+    }
+
+    // t = 1
+    float x1 = qkv_b[1 * 12288 + c];
+    float s1 = h0 * w0 + h1 * w1 + h2 * w2 + x1 * w3;
+    out_b[1 * 8192 + c] = s1 / (1.0f + expf(-s1));
+    hist[0 * 8192 + c] = h1;
+    hist[1 * 8192 + c] = h2;
+    hist[2 * 8192 + c] = x1;
+}
+
+__global__ void q4_deltanet_b2_fused_snap_kernel(
+    float* __restrict__ S_all,            // [32, 128, 128]
+    float* __restrict__ S_snap_all,       // [32, 128, 128] (optional, may be null)
+    const float* __restrict__ conv_b,     // [2, 8192]
+    const float* __restrict__ gate_b,     // [2, 32]
+    const float* __restrict__ beta_b,     // [2, 32]
+    const float* __restrict__ ssm_norm_w, // [128]
+    const float* __restrict__ qkv_b,      // [2, 12288] (z is at +8192)
+    float* __restrict__ out_b)            // [2, 4096]
+{
+    extern __shared__ float s_S[];        // 128 * 128 floats = 65536 bytes
+    __shared__ float sq[128], sk[128], s_red[4];
+    int h  = blockIdx.x;                  // 0..31
+    int j  = threadIdx.x;                 // 0..127
+    int hk = h & 15;
+    float* S      = S_all      + (size_t)h * 128 * 128;
+    float* S_snap = S_snap_all ? (S_snap_all + (size_t)h * 128 * 128) : nullptr;
+
+    // 1. Load S ONCE into 64KB shared memory
+    #pragma unroll 4
+    for (int i = 0; i < 128; ++i) s_S[i * 128 + j] = S[i * 128 + j];
+    __syncthreads();
+
+    float nw = ssm_norm_w[j];
+    const float r128 = rsqrtf(128.0f);
+
+    #pragma unroll
+    for (int t = 0; t < 2; ++t) {
+        const float* ct = conv_b + t * 8192;
+        sq[j] = ct[hk * 128 + j] * r128;
+        sk[j] = ct[2048 + hk * 128 + j];
+        __syncthreads();
+
+        float g = expf(gate_b[t * 32 + h]);
+        float b = beta_b[t * 32 + h];
+        float v_pred = 0.0f;
+        #pragma unroll 4
+        for (int i = 0; i < 128; ++i) {
+            float sij = s_S[i * 128 + j] * g;
+            s_S[i * 128 + j] = sij;
+            v_pred += sij * sk[i];
+        }
+        float delta = b * (ct[4096 + h * 128 + j] - v_pred);
+        float out_j = 0.0f;
+        #pragma unroll 4
+        for (int i = 0; i < 128; ++i) {
+            float sij = s_S[i * 128 + j] + sk[i] * delta;
+            s_S[i * 128 + j] = sij;
+            if (t == 0 && S_snap) S_snap[i * 128 + j] = sij;
+            if (t == 1)           S[i * 128 + j]      = sij;
+            out_j += sij * sq[i];
+        }
+        // Fused Gated RMSNorm per head
+        float ss = out_j * out_j;
+        for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xffffffff, ss, off);
+        if ((j & 31) == 0) s_red[j >> 5] = ss;
+        __syncthreads();
+        float rms = rsqrtf((s_red[0] + s_red[1] + s_red[2] + s_red[3]) * (1.0f / 128.0f) + 1e-6f);
+        float zv  = qkv_b[t * 12288 + 8192 + h * 128 + j];
+        float sig_z = 1.0f / (1.0f + expf(-zv));
+        out_b[t * 4096 + h * 128 + j] = out_j * rms * nw * sig_z;
+        __syncthreads();
+    }
+}
+
+
+// ---- Phase 3: Fused B=4 Conv1D+SiLU+Snap[0..2] & Fused B=4 DeltaNet+Snap[0..2]+GatedRMSNorm ----
+__global__ void q4_ssm_conv1d_silu_b4_snap_kernel(
+    const float* __restrict__ qkv_b,
+    float* __restrict__ hist,
+    float* __restrict__ hist_s0, float* __restrict__ hist_s1, float* __restrict__ hist_s2,
+    const float* __restrict__ w,
+    float* __restrict__ out_b)
+{
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= 8192) return;
+    float w0 = w[c * 4 + 0], w1 = w[c * 4 + 1], w2 = w[c * 4 + 2], w3 = w[c * 4 + 3];
+    float h0 = hist[0 * 8192 + c], h1 = hist[1 * 8192 + c], h2 = hist[2 * 8192 + c];
+    float* snaps[3] = { hist_s0, hist_s1, hist_s2 };
+    #pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        float x = qkv_b[t * 12288 + c];
+        float v = h0 * w0 + h1 * w1 + h2 * w2 + x * w3;
+        out_b[t * 8192 + c] = v / (1.0f + expf(-v));
+        h0 = h1; h1 = h2; h2 = x;
+        if (t < 3 && snaps[t]) {
+            snaps[t][0 * 8192 + c] = h0;
+            snaps[t][1 * 8192 + c] = h1;
+            snaps[t][2 * 8192 + c] = h2;
+        }
+    }
+    hist[0 * 8192 + c] = h0;
+    hist[1 * 8192 + c] = h1;
+    hist[2 * 8192 + c] = h2;
+}
+
+__global__ void q4_deltanet_b4_fused_snap_kernel(
+    float* __restrict__ S_all,
+    float* __restrict__ S_s0, float* __restrict__ S_s1, float* __restrict__ S_s2,
+    const float* __restrict__ conv_b,
+    const float* __restrict__ gate_b,
+    const float* __restrict__ beta_b,
+    const float* __restrict__ ssm_norm_w,
+    const float* __restrict__ qkv_b,
+    float* __restrict__ out_b)
+{
+    extern __shared__ float s_S[];
+    __shared__ float sq[128], sk[128], s_red[4];
+    int h  = blockIdx.x;
+    int j  = threadIdx.x;
+    int hk = h & 15;
+    size_t hoff = (size_t)h * 128 * 128;
+    float* S = S_all + hoff;
+    float* snaps[3] = { S_s0 ? S_s0 + hoff : nullptr, S_s1 ? S_s1 + hoff : nullptr, S_s2 ? S_s2 + hoff : nullptr };
+
+    #pragma unroll 4
+    for (int i = 0; i < 128; ++i) s_S[i * 128 + j] = S[i * 128 + j];
+    __syncthreads();
+
+    float nw = ssm_norm_w[j];
+    const float r128 = rsqrtf(128.0f);
+
+    #pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        const float* ct = conv_b + t * 8192;
+        sq[j] = ct[hk * 128 + j] * r128;
+        sk[j] = ct[2048 + hk * 128 + j];
+        __syncthreads();
+
+        float g = expf(gate_b[t * 32 + h]);
+        float b = beta_b[t * 32 + h];
+        float v_pred = 0.0f;
+        #pragma unroll 4
+        for (int i = 0; i < 128; ++i) {
+            float sij = s_S[i * 128 + j] * g;
+            s_S[i * 128 + j] = sij;
+            v_pred += sij * sk[i];
+        }
+        float delta = b * (ct[4096 + h * 128 + j] - v_pred);
+        float out_j = 0.0f;
+        #pragma unroll 4
+        for (int i = 0; i < 128; ++i) {
+            float sij = s_S[i * 128 + j] + sk[i] * delta;
+            s_S[i * 128 + j] = sij;
+            if (t < 3 && snaps[t]) snaps[t][i * 128 + j] = sij;
+            if (t == 3)            S[i * 128 + j]        = sij;
+            out_j += sij * sq[i];
+        }
+        float ss = out_j * out_j;
+        for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xffffffff, ss, off);
+        if ((j & 31) == 0) s_red[j >> 5] = ss;
+        __syncthreads();
+        float rms = rsqrtf((s_red[0] + s_red[1] + s_red[2] + s_red[3]) * (1.0f / 128.0f) + 1e-6f);
+        float zv  = qkv_b[t * 12288 + 8192 + h * 128 + j];
+        float sig_z = 1.0f / (1.0f + expf(-zv));
+        out_b[t * 4096 + h * 128 + j] = out_j * rms * nw * sig_z;
+        __syncthreads();
+    }
+}
+
 __global__ void q4_deltanet_step_kernel(float* __restrict__ S_all,
                                         const float* __restrict__ q_all, // [16, 128]
                                         const float* __restrict__ k_all, // [16, 128]
@@ -1970,12 +2201,23 @@ struct GliccEngine {
     cudaGraphExec_t g_exec_prefill2;
     cudaGraphExec_t g_exec_b16[3];
     cudaGraphExec_t g_exec_b2[3];
+    cudaGraphExec_t g_exec_b4[3];
     cudaGraphExec_t g_exec_mtp;
     float *d_logits2; int32_t *d_arg2;
+    float *d_logits4; int32_t *d_arg4;
+    float *d_ssm_S_snap4[40][3], *d_conv_hist_snap4[40][3], *d_ple_hist9_snap4[3];
+    int32_t tok_hist_snap4[3][3];
     uint8_t *d_seen;
     uint8_t *d_recent_cnt;
     int32_t *d_recent64;
     int recent_pos;
+    int32_t h_dry_hist[512];
+    int h_dry_len;
+    int32_t *d_dry_toks;
+    float *d_dry_pens;
+    const float *h_vis_embd;
+    int vis_start_pos;
+    int vis_n_tokens;
     float s_temp, s_top_p, s_pres_pen;
     int s_top_k;
     uint64_t s_rng;
@@ -2134,6 +2376,8 @@ extern "C" GliccEngine* glicc_engine_create(const TrueLayerPtrs* layers, int n_l
         cudaMalloc(&E->b_sgate[d],   256*32*4);
         cudaMalloc(&E->b_conv[d],    256*8192*4);
         cudaFuncSetAttribute(q4_deltanet_batch_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+        cudaFuncSetAttribute(q4_deltanet_b2_fused_snap_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+        cudaFuncSetAttribute(q4_deltanet_b4_fused_snap_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
         cudaMalloc(&E->b_s_out[d], 256*4096*4);
         cudaMalloc(&E->b_ao[d],    256*2048*4);
         cudaMalloc(&E->b_k[d],     256*512*4);
@@ -2158,6 +2402,12 @@ extern "C" GliccEngine* glicc_engine_create(const TrueLayerPtrs* layers, int n_l
             cudaMalloc(&E->d_recent64, 128 * 4);
             cudaMemset(E->d_recent64, 0xff, 128 * 4);
             E->recent_pos = 0;
+            E->h_dry_len = 0;
+            cudaMalloc(&E->d_dry_toks, 64 * sizeof(int32_t));
+            cudaMalloc(&E->d_dry_pens, 64 * sizeof(float));
+            E->h_vis_embd = NULL;
+            E->vis_start_pos = -1;
+            E->vis_n_tokens = 0;
             E->s_temp = 0.0f; E->s_top_p = 0.8f; E->s_top_k = 40; E->s_pres_pen = 0.0f; E->s_rng = 0x9e3779b97f4a7c15ULL;
         }
         cudaMalloc(&E->b_mxq512[d], 8*8*512); cudaMalloc(&E->b_mxs512[d], 8*8*16*4);
@@ -2208,7 +2458,11 @@ extern "C" GliccEngine* glicc_engine_create(const TrueLayerPtrs* layers, int n_l
         void* mp = mmap(nullptr, E->ple_mmap_len, PROT_READ, MAP_PRIVATE, E->ple_fd, 0);
         if (mp != MAP_FAILED) {
             E->ple_mmap = (const uint8_t*)mp + E->ple.ple_table_file_offset;
-            // on-demand page-in (no startup disk thrash)
+            size_t ple_bytes = E->ple_mmap_len - E->ple.ple_table_file_offset;
+            madvise((void*)E->ple_mmap, ple_bytes, MADV_WILLNEED);
+            volatile uint8_t sink = 0;
+            for (size_t off = 0; off < ple_bytes; off += 4096) sink ^= E->ple_mmap[off];
+            (void)sink;
         }
         cudaSetDevice(0);
         cudaMallocHost(&E->h_ple_emb, 512 * 2048 * 4);
@@ -2492,6 +2746,10 @@ static void glicc_engine_capture_graphs(GliccEngine* E) {
 
 
 static void glicc_engine_prefill_chunk(GliccEngine* E, const int32_t* tokens, int start_pos, int B) {
+    static int prof_b2 = -1;
+    if (prof_b2 < 0) { const char* ev = getenv("GLICC_PROF_B2"); prof_b2 = ev ? atoi(ev) : 0; }
+    struct timespec pt0, pt1, pt2, pt3, pt4, pt5, pt6;
+    if (B == 2 && prof_b2 > 0) clock_gettime(CLOCK_MONOTONIC, &pt0);
     glicc_kv_ensure_pages(E, start_pos + B);
     // 1. Token embeddings + PLE embeddings for B tokens on GPU 0
     cudaSetDevice(0);
@@ -2500,11 +2758,17 @@ static void glicc_engine_prefill_chunk(GliccEngine* E, const int32_t* tokens, in
         E->cached_tokens[start_pos + t] = tok;
         E->tok_hist[2] = E->tok_hist[1]; E->tok_hist[1] = E->tok_hist[0]; E->tok_hist[0] = tok;
         if (B == 2 && t == 0) memcpy(E->tok_hist_snap, E->tok_hist, sizeof(E->tok_hist));
+        if (B == 4 && t < 3) memcpy(E->tok_hist_snap4[t], E->tok_hist, sizeof(E->tok_hist));
         if (E->ple_fd >= 0) {
             if (E->ple_mmap) ple_lookup_mmap(E->ple_mmap, E->ple.ple_table_type, E->tok_hist[0], E->tok_hist[1], E->tok_hist[2], E->h_ple_emb + t * 2048);
             else ple_lookup_host(E->ple_fd, E->ple.ple_table_file_offset, E->ple.ple_table_type, E->tok_hist[0], E->tok_hist[1], E->tok_hist[2], E->h_ple_emb + t * 2048);
         }
-        token_embd_lookup_dispatch(E->token_embd_type, E->token_embd_q8, tok, E->d_embd[0], 2048, E->st[0]);
+        int pos_t = start_pos + t;
+        if (E->vis_n_tokens > 0 && E->h_vis_embd && pos_t >= E->vis_start_pos && pos_t < E->vis_start_pos + E->vis_n_tokens) {
+            cudaMemcpyAsync(E->d_embd[0], E->h_vis_embd + (size_t)(pos_t - E->vis_start_pos) * 2048, 2048 * sizeof(float), cudaMemcpyHostToDevice, E->st[0]);
+        } else {
+            token_embd_lookup_dispatch(E->token_embd_type, E->token_embd_q8, tok, E->d_embd[0], 2048, E->st[0]);
+        }
         q4_hc_init_kernel<<<8, 256, 0, E->st[0]>>>(E->d_embd[0], E->b_res[0] + t * 8192);
     }
     if (E->ple_fd >= 0) {
@@ -2518,8 +2782,32 @@ static void glicc_engine_prefill_chunk(GliccEngine* E, const int32_t* tokens, in
         cudaSetDevice(d);
         cudaMemcpyAsync(E->d_pos_b[d], h_pos_b, (size_t)B * 4, cudaMemcpyHostToDevice, E->st[d]);
     }
-    cudaGraphExec_t* g_target = (B == 2) ? E->g_exec_b2 : nullptr;
+    cudaGraphExec_t* g_target = (B == 2 && prof_b2 != 2) ? E->g_exec_b2 : (B == 4 ? E->g_exec_b4 : nullptr);
     if (g_target && g_target[0] != nullptr) {
+        if (prof_b2 == 1) {
+            auto ms_diff = [](struct timespec a, struct timespec b) { return (b.tv_sec - a.tv_sec)*1e3 + (b.tv_nsec - a.tv_nsec)*1e-6; };
+            clock_gettime(CLOCK_MONOTONIC, &pt1);
+            cudaSetDevice(0); cudaGraphLaunch(g_target[0], E->st[0]); cudaStreamSynchronize(E->st[0]);
+            clock_gettime(CLOCK_MONOTONIC, &pt2);
+            cudaMemcpyPeer(E->b_res[1], 1, E->b_res[0], 0, (size_t)B * 8192 * 4);
+            clock_gettime(CLOCK_MONOTONIC, &pt3);
+            cudaSetDevice(1); cudaGraphLaunch(g_target[1], E->st[1]); cudaStreamSynchronize(E->st[1]);
+            clock_gettime(CLOCK_MONOTONIC, &pt4);
+            cudaMemcpyPeer(E->b_res[2], 2, E->b_res[1], 1, (size_t)B * 8192 * 4);
+            clock_gettime(CLOCK_MONOTONIC, &pt5);
+            cudaSetDevice(2); cudaGraphLaunch(g_target[2], E->st[2]); cudaStreamSynchronize(E->st[2]);
+            clock_gettime(CLOCK_MONOTONIC, &pt6);
+            static double s_ple=0, s_g0=0, s_p01=0, s_g1=0, s_p12=0, s_g2=0; static int s_n=0;
+            s_ple += ms_diff(pt0, pt1); s_g0 += ms_diff(pt1, pt2); s_p01 += ms_diff(pt2, pt3);
+            s_g1  += ms_diff(pt3, pt4); s_p12 += ms_diff(pt4, pt5); s_g2 += ms_diff(pt5, pt6);
+            if (++s_n == 15) {
+                printf("  [B2-PROF avg/%d] ple+prep=%.2fms | gpu0=%.2fms | peer01=%.2fms | gpu1=%.2fms | peer12=%.2fms | gpu2=%.2fms | sum=%.2fms\n",
+                       s_n, s_ple/s_n, s_g0/s_n, s_p01/s_n, s_g1/s_n, s_p12/s_n, s_g2/s_n,
+                       (s_ple+s_g0+s_p01+s_g1+s_p12+s_g2)/s_n);
+                fflush(stdout);
+            }
+            return;
+        }
         cudaSetDevice(0); cudaGraphLaunch(g_target[0], E->st[0]); cudaStreamSynchronize(E->st[0]);
         cudaMemcpyPeer(E->b_res[1], 1, E->b_res[0], 0, (size_t)B * 8192 * 4);
         cudaSetDevice(1); cudaGraphLaunch(g_target[1], E->st[1]); cudaStreamSynchronize(E->st[1]);
@@ -2560,9 +2848,13 @@ static void glicc_engine_prefill_chunk(GliccEngine* E, const int32_t* tokens, in
                 q4_hc_rmsnorm_kernel<<<4, 256, 0, E->st[0]>>>(E->d_ple_gated, (const float*)E->ple.ple_norm_conv, E->d_xn[0], 1e-6f);
                 q4_ple_conv_add_kernel<<<32, 256, 0, E->st[0]>>>(E->d_xn[0], E->d_ple_gated, E->d_ple_hist9, E->ple.ple_conv1d, E->ple.ple_conv1d_is_bf16, E->b_res[0] + t*8192);
                 if (B == 2 && t == 0 && E->has_mtp) cudaMemcpyAsync(E->d_ple_hist9_snap, E->d_ple_hist9, (size_t)9 * 8192 * 4, cudaMemcpyDeviceToDevice, E->st[0]);
+                if (B == 4 && t < 3 && E->has_mtp) cudaMemcpyAsync(E->d_ple_hist9_snap4[t], E->d_ple_hist9, (size_t)9 * 8192 * 4, cudaMemcpyDeviceToDevice, E->st[0]);
             }
         }
 
+        bool p2 = (B == 2 && prof_b2 == 2 && (l == 0 || l == 3));
+        cudaEvent_t pe[8];
+        if (p2) { for (int i = 0; i < 8; ++i) cudaEventCreate(&pe[i]); cudaEventRecord(pe[0], E->st[d]); }
         // A. HC Pre-Attn (batched Q8_0!)
         q4_hc_rmsnorm_batch_kernel<<<dim3(4, B), 256, 0, E->st[d]>>>(E->b_res[d], (const float*)L.hc_attn_norm, E->b_xn[d], 1e-6f, B);
         if (B >= 8) {
@@ -2580,6 +2872,7 @@ static void glicc_engine_prefill_chunk(GliccEngine* E, const int32_t* tokens, in
         }
         q4_hc_gate_mean_batch_kernel<<<dim3(8, B), 256, 0, E->st[d]>>>(E->b_xn[d], E->b_gate[d], E->b_mixed[d], B);
 
+        if (p2) cudaEventRecord(pe[1], E->st[d]);
         // B. DeltaNet OR Full GQA Attention (batched Q8_0 projections!)
         if (B < 8) q8_1_quant_stream(E->b_mixed[d], E->b_xq2k[d], E->b_xs2k[d], B * 2048, E->st[d]);
         if (!L.is_full_attn) {
@@ -2593,6 +2886,43 @@ static void glicc_engine_prefill_chunk(GliccEngine* E, const int32_t* tokens, in
                 q4_l2_norm_qk_batch_kernel<<<dim3(32, B), 128, 0, E->st[d]>>>(E->b_conv[d], B, 1e-6f);
                 q4_deltanet_batch_kernel<<<32, 128, 65536, E->st[d]>>>(E->d_ssm_S[l], E->b_conv[d], E->b_sgate[d], E->b_beta[d], E->b_s_out[d], B);
                 q4_ssm_norm_gated_batch_kernel<<<dim3(32, B), 128, 0, E->st[d]>>>(E->b_s_out[d], (const float*)L.ssm_norm, E->b_qkv[d], B, 1e-6f);
+            } else if (B == 2) {
+                if (L.ssm_beta_alpha_is_q8 == 30) {
+                    q4_bf16_gemv_kernel<<<64, 256, 0, E->st[d]>>>((const __nv_bfloat16*)L.ssm_beta_alpha, E->b_mixed[d],        E->b_ba[d],      64, 2048);
+                    q4_bf16_gemv_kernel<<<64, 256, 0, E->st[d]>>>((const __nv_bfloat16*)L.ssm_beta_alpha, E->b_mixed[d] + 2048, E->b_ba[d] + 64, 64, 2048);
+                } else if (L.ssm_beta_alpha_is_q8) {
+                    q8_0_gemm_batch_stream(L.ssm_beta_alpha, (const int32_t*)E->b_xq2k[d], E->b_xs2k[d], E->b_ba[d], 64, 2048, 2, E->st[d]);
+                } else {
+                    q4_f32_gemm_ba_batch_kernel<<<dim3(64, 2), 256, 0, E->st[d]>>>((const float*)L.ssm_beta_alpha, E->b_mixed[d], E->b_ba[d], 2);
+                }
+                q4_ssm_beta_gate_batch_kernel<<<2, 32, 0, E->st[d]>>>(E->b_ba[d], (const float*)L.ssm_dt, (const float*)L.ssm_a, E->b_beta[d], E->b_sgate[d], 2);
+                q4_ssm_conv1d_silu_b2_snap_kernel<<<32, 256, 0, E->st[d]>>>(E->b_qkv[d], E->d_conv_hist[l], E->has_mtp ? E->d_conv_hist_snap[l] : nullptr, (const float*)L.ssm_conv1d, E->b_conv[d]);
+                q4_l2_norm_qk_batch_kernel<<<dim3(32, 2), 128, 0, E->st[d]>>>(E->b_conv[d], 2, 1e-6f);
+                q4_deltanet_b2_fused_snap_kernel<<<32, 128, 65536, E->st[d]>>>(
+                    E->d_ssm_S[l], E->has_mtp ? E->d_ssm_S_snap[l] : nullptr,
+                    E->b_conv[d], E->b_sgate[d], E->b_beta[d], (const float*)L.ssm_norm, E->b_qkv[d], E->b_s_out[d]);
+            } else if (B == 4) {
+                if (L.ssm_beta_alpha_is_q8 == 30) {
+                    for (int t = 0; t < 4; ++t) q4_bf16_gemv_kernel<<<64, 256, 0, E->st[d]>>>((const __nv_bfloat16*)L.ssm_beta_alpha, E->b_mixed[d] + t*2048, E->b_ba[d] + t*64, 64, 2048);
+                } else if (L.ssm_beta_alpha_is_q8) {
+                    q8_0_gemm_batch_stream(L.ssm_beta_alpha, (const int32_t*)E->b_xq2k[d], E->b_xs2k[d], E->b_ba[d], 64, 2048, 4, E->st[d]);
+                } else {
+                    q4_f32_gemm_ba_batch_kernel<<<dim3(64, 4), 256, 0, E->st[d]>>>((const float*)L.ssm_beta_alpha, E->b_mixed[d], E->b_ba[d], 4);
+                }
+                q4_ssm_beta_gate_batch_kernel<<<4, 32, 0, E->st[d]>>>(E->b_ba[d], (const float*)L.ssm_dt, (const float*)L.ssm_a, E->b_beta[d], E->b_sgate[d], 4);
+                q4_ssm_conv1d_silu_b4_snap_kernel<<<32, 256, 0, E->st[d]>>>(
+                    E->b_qkv[d], E->d_conv_hist[l],
+                    E->has_mtp ? E->d_conv_hist_snap4[l][0] : nullptr,
+                    E->has_mtp ? E->d_conv_hist_snap4[l][1] : nullptr,
+                    E->has_mtp ? E->d_conv_hist_snap4[l][2] : nullptr,
+                    (const float*)L.ssm_conv1d, E->b_conv[d]);
+                q4_l2_norm_qk_batch_kernel<<<dim3(32, 4), 128, 0, E->st[d]>>>(E->b_conv[d], 4, 1e-6f);
+                q4_deltanet_b4_fused_snap_kernel<<<32, 128, 65536, E->st[d]>>>(
+                    E->d_ssm_S[l],
+                    E->has_mtp ? E->d_ssm_S_snap4[l][0] : nullptr,
+                    E->has_mtp ? E->d_ssm_S_snap4[l][1] : nullptr,
+                    E->has_mtp ? E->d_ssm_S_snap4[l][2] : nullptr,
+                    E->b_conv[d], E->b_sgate[d], E->b_beta[d], (const float*)L.ssm_norm, E->b_qkv[d], E->b_s_out[d]);
             } else {
                 for (int t = 0; t < B; t++) {
                     if (L.ssm_beta_alpha_is_q8 == 30) q4_bf16_gemv_kernel<<<64, 256, 0, E->st[d]>>>((const __nv_bfloat16*)L.ssm_beta_alpha, E->b_mixed[d] + t*2048, E->d_ba[d], 64, 2048);
@@ -2605,10 +2935,6 @@ static void glicc_engine_prefill_chunk(GliccEngine* E, const int32_t* tokens, in
                     q4_deltanet_step_kernel<<<32, 128, 0, E->st[d]>>>(E->d_ssm_S[l], E->d_conv[d], E->d_conv[d] + 2048, E->d_conv[d] + 4096,
                                                                       E->d_sgate[d], E->d_beta[d], E->b_s_out[d] + t*4096);
                     q4_ssm_norm_gated_kernel<<<32, 128, 0, E->st[d]>>>(E->b_s_out[d] + t*4096, (const float*)L.ssm_norm, E->b_qkv[d] + t*12288 + 8192, 1e-6f);
-                    if (B == 2 && t == 0 && E->has_mtp) {
-                        cudaMemcpyAsync(E->d_ssm_S_snap[l], E->d_ssm_S[l], (size_t)32 * 128 * 128 * 4, cudaMemcpyDeviceToDevice, E->st[d]);
-                        cudaMemcpyAsync(E->d_conv_hist_snap[l], E->d_conv_hist[l], (size_t)3 * 8192 * 4, cudaMemcpyDeviceToDevice, E->st[d]);
-                    }
                 }
             }
             if (B < 8) q8_1_quant_stream(E->b_s_out[d], E->b_xq2k[d], E->b_xs2k[d], B * 4096, E->st[d]);
@@ -2634,6 +2960,7 @@ static void glicc_engine_prefill_chunk(GliccEngine* E, const int32_t* tokens, in
         }
         q4_hc_combine_batch_kernel<<<dim3(8, B), 256, 0, E->st[d]>>>(E->b_res[d], E->b_ao[d], E->b_lo[d], B);
 
+        if (p2) cudaEventRecord(pe[2], E->st[d]);
         // C. HC Pre-FFN (batched Q8_0!)
         q4_hc_rmsnorm_batch_kernel<<<dim3(4, B), 256, 0, E->st[d]>>>(E->b_res[d], (const float*)L.hc_ffn_norm, E->b_xn[d], 1e-6f, B);
         if (B >= 8) {
@@ -2651,6 +2978,7 @@ static void glicc_engine_prefill_chunk(GliccEngine* E, const int32_t* tokens, in
         }
         q4_hc_gate_mean_batch_kernel<<<dim3(8, B), 256, 0, E->st[d]>>>(E->b_xn[d], E->b_gate[d], E->b_mixed[d], B);
 
+        if (p2) cudaEventRecord(pe[3], E->st[d]);
         // D. MoE (Top-8 per token) + Batched Shared Expert (Q8_0!)
         if (B >= 8) {
             dense_gemm_cublas_stream(d, L.ffn_gate_shexp_type, L.ffn_gate_shexp, E->b_mixed[d], E->b_eg[d], 512, 2048, B, E->st[d]);
@@ -2674,17 +3002,57 @@ static void glicc_engine_prefill_chunk(GliccEngine* E, const int32_t* tokens, in
             q4_swiglu_kernel<<<(B*512 + 255)/256, 256, 0, E->st[d]>>>(E->b_eg[d], E->b_eu[d], E->b_eg[d], B * 512);
             q8_1_quant_stream(E->b_eg[d], E->b_xq512[d], E->b_xs512[d], B * 512, E->st[d]);
             dense_gemm_dispatch(d, L.ffn_down_shexp_type, L.ffn_down_shexp, E->b_eg[d], (const int32_t*)E->b_xq512[d], E->b_xs512[d], E->b_ed[d], 2048, 512, B, E->st[d]);
-            for (int t = 0; t < B; t++) {
-                q4_f32_gemv_kernel<<<256, 256, 0, E->st[d]>>>((const float*)L.ffn_gate_inp, E->b_mixed[d] + t*2048, E->d_rlog[d], 256, 2048);
-                q4_top8_kernel<<<1, 256, 0, E->st[d]>>>(E->d_rlog[d], E->b_ti[d] + t*8, E->b_tw[d] + t*8);
+            if (p2) cudaEventRecord(pe[4], E->st[d]);
+            if (B == 2) {
+                q4_f32_gemv_router_b2_kernel<<<256, 128, 0, E->st[d]>>>((const float*)L.ffn_gate_inp, E->b_mixed[d], E->b_lo_pack[d]);
+                q4_top8_batch_kernel<<<2, 256, 0, E->st[d]>>>(E->b_lo_pack[d], E->b_ti[d], E->b_tw[d], 2);
+            } else if (B == 4) {
+                q4_f32_gemv_router_b2_kernel<<<256, 128, 0, E->st[d]>>>((const float*)L.ffn_gate_inp, E->b_mixed[d],        E->b_lo_pack[d]);
+                q4_f32_gemv_router_b2_kernel<<<256, 128, 0, E->st[d]>>>((const float*)L.ffn_gate_inp, E->b_mixed[d] + 4096, E->b_lo_pack[d] + 512);
+                q4_top8_batch_kernel<<<4, 256, 0, E->st[d]>>>(E->b_lo_pack[d], E->b_ti[d], E->b_tw[d], 4);
+            } else {
+                for (int t = 0; t < B; t++) {
+                    q4_f32_gemv_kernel<<<256, 256, 0, E->st[d]>>>((const float*)L.ffn_gate_inp, E->b_mixed[d] + t*2048, E->d_rlog[d], 256, 2048);
+                    q4_top8_kernel<<<1, 256, 0, E->st[d]>>>(E->d_rlog[d], E->b_ti[d] + t*8, E->b_tw[d] + t*8);
+                }
             }
-            moe_gemv_top8_batch_dispatch(L.ffn_gate_exps_type, L.ffn_gate_exps, E->b_ti[d], (const int32_t*)E->b_xq2k[d], E->b_xs2k[d], E->b_meg[d], 512, 2048, 0, B, E->st[d]);
-            moe_gemv_top8_batch_dispatch(L.ffn_up_exps_type,   L.ffn_up_exps,   E->b_ti[d], (const int32_t*)E->b_xq2k[d], E->b_xs2k[d], E->b_meu[d], 512, 2048, 0, B, E->st[d]);
-            q4_swiglu_kernel<<<(B*4096 + 255)/256, 256, 0, E->st[d]>>>(E->b_meg[d], E->b_meu[d], E->b_meg[d], B * 4096);
-            q8_1_quant_stream(E->b_meg[d], E->b_mxq512[d], E->b_mxs512[d], B * 4096, E->st[d]);
+            if (p2) cudaEventRecord(pe[5], E->st[d]);
+            if (B == 2 && L.ffn_gate_exps_type == L.ffn_up_exps_type && (L.ffn_gate_exps_type == 21 || L.ffn_gate_exps_type == 22 || L.ffn_gate_exps_type == 18)) {
+                if (L.ffn_gate_exps_type == 21) iq3_s_moe_fused_gate_up_swiglu_q8_b2_stream(L.ffn_gate_exps, L.ffn_up_exps, E->b_ti[d], (const int32_t*)E->b_xq2k[d], E->b_xs2k[d], E->b_mxq512[d], E->b_mxs512[d], 512, 2048, E->st[d]);
+                else if (L.ffn_gate_exps_type == 22) iq2_s_moe_fused_gate_up_swiglu_q8_b2_stream(L.ffn_gate_exps, L.ffn_up_exps, E->b_ti[d], (const int32_t*)E->b_xq2k[d], E->b_xs2k[d], E->b_mxq512[d], E->b_mxs512[d], 512, 2048, E->st[d]);
+                else iq3_xxs_moe_fused_gate_up_swiglu_q8_b2_stream(L.ffn_gate_exps, L.ffn_up_exps, E->b_ti[d], (const int32_t*)E->b_xq2k[d], E->b_xs2k[d], E->b_mxq512[d], E->b_mxs512[d], 512, 2048, E->st[d]);
+            } else if (B == 4 && L.ffn_gate_exps_type == L.ffn_up_exps_type && (L.ffn_gate_exps_type == 21 || L.ffn_gate_exps_type == 22 || L.ffn_gate_exps_type == 18)) {
+                if (L.ffn_gate_exps_type == 21) iq3_s_moe_fused_gate_up_swiglu_q8_b4_stream(L.ffn_gate_exps, L.ffn_up_exps, E->b_ti[d], (const int32_t*)E->b_xq2k[d], E->b_xs2k[d], E->b_mxq512[d], E->b_mxs512[d], 512, 2048, E->st[d]);
+                else if (L.ffn_gate_exps_type == 22) iq2_s_moe_fused_gate_up_swiglu_q8_b4_stream(L.ffn_gate_exps, L.ffn_up_exps, E->b_ti[d], (const int32_t*)E->b_xq2k[d], E->b_xs2k[d], E->b_mxq512[d], E->b_mxs512[d], 512, 2048, E->st[d]);
+                else iq3_xxs_moe_fused_gate_up_swiglu_q8_b4_stream(L.ffn_gate_exps, L.ffn_up_exps, E->b_ti[d], (const int32_t*)E->b_xq2k[d], E->b_xs2k[d], E->b_mxq512[d], E->b_mxs512[d], 512, 2048, E->st[d]);
+            } else {
+                moe_gemv_top8_batch_dispatch(L.ffn_gate_exps_type, L.ffn_gate_exps, E->b_ti[d], (const int32_t*)E->b_xq2k[d], E->b_xs2k[d], E->b_meg[d], 512, 2048, 0, B, E->st[d]);
+                moe_gemv_top8_batch_dispatch(L.ffn_up_exps_type,   L.ffn_up_exps,   E->b_ti[d], (const int32_t*)E->b_xq2k[d], E->b_xs2k[d], E->b_meu[d], 512, 2048, 0, B, E->st[d]);
+                q4_swiglu_kernel<<<(B*4096 + 255)/256, 256, 0, E->st[d]>>>(E->b_meg[d], E->b_meu[d], E->b_meg[d], B * 4096);
+                q8_1_quant_stream(E->b_meg[d], E->b_mxq512[d], E->b_mxs512[d], B * 4096, E->st[d]);
+            }
             moe_gemv_top8_batch_dispatch(L.ffn_down_exps_type, L.ffn_down_exps, E->b_ti[d], (const int32_t*)E->b_mxq512[d], E->b_mxs512[d], E->b_med[d], 2048, 512, 1, B, E->st[d]);
             q4_shexp_gate_batch_kernel<<<B, 256, 0, E->st[d]>>>((const float*)L.ffn_gate_inp_shexp, E->b_mixed[d], E->b_sgate[d], B);
             q4_moe_shexp_hc_combine_batch_kernel<<<dim3(8, B), 256, 0, E->st[d]>>>(E->b_res[d], E->b_med[d], E->b_tw[d], E->b_ed[d], E->b_sgate[d], E->b_lo[d], B);
+        }
+        if (p2) {
+            cudaEventRecord(pe[6], E->st[d]);
+            cudaEventSynchronize(pe[6]);
+            float t_hca=0, t_attn=0, t_hcf=0, t_sh=0, t_rtr=0, t_moe=0, t_tot=0;
+            cudaEventElapsedTime(&t_hca,  pe[0], pe[1]);
+            cudaEventElapsedTime(&t_attn, pe[1], pe[2]);
+            cudaEventElapsedTime(&t_hcf,  pe[2], pe[3]);
+            cudaEventElapsedTime(&t_sh,   pe[3], pe[4]);
+            cudaEventElapsedTime(&t_rtr,  pe[4], pe[5]);
+            cudaEventElapsedTime(&t_moe,  pe[5], pe[6]);
+            cudaEventElapsedTime(&t_tot,  pe[0], pe[6]);
+            static int p2_cnt[4] = {0,0,0,0};
+            if (++p2_cnt[l] == 5) {
+                printf("  [L%d-B2-OP %s] hc_attn=%.3fms | attn/ssm=%.3fms | hc_ffn=%.3fms | shexp=%.3fms | router=%.3fms | moe_exps+comb=%.3fms | tot=%.3fms\n",
+                       l, L.is_full_attn ? "FULL_ATTN" : "DELTANET ", t_hca, t_attn, t_hcf, t_sh, t_rtr, t_moe, t_tot);
+                fflush(stdout);
+            }
+            for (int i = 0; i < 8; ++i) cudaEventDestroy(pe[i]);
         }
     }
     cudaSetDevice(2);
@@ -2915,7 +3283,12 @@ static int glicc_engine_prefill_pipelined(GliccEngine* E, const int32_t* tokens,
                     if (E->ple_mmap) ple_lookup_mmap(E->ple_mmap, E->ple.ple_table_type, E->tok_hist[0], E->tok_hist[1], E->tok_hist[2], ple_dst);
                     else ple_lookup_host(E->ple_fd, E->ple.ple_table_file_offset, E->ple.ple_table_type, E->tok_hist[0], E->tok_hist[1], E->tok_hist[2], ple_dst);
                 }
-                token_embd_lookup_dispatch(E->token_embd_type, E->token_embd_q8, tok, E->d_embd[0], 2048, E->st[0]);
+                int pos_t = sp + t;
+                if (E->vis_n_tokens > 0 && E->h_vis_embd && pos_t >= E->vis_start_pos && pos_t < E->vis_start_pos + E->vis_n_tokens) {
+                    cudaMemcpyAsync(E->d_embd[0], E->h_vis_embd + (size_t)(pos_t - E->vis_start_pos) * 2048, 2048 * sizeof(float), cudaMemcpyHostToDevice, E->st[0]);
+                } else {
+                    token_embd_lookup_dispatch(E->token_embd_type, E->token_embd_q8, tok, E->d_embd[0], 2048, E->st[0]);
+                }
                 q4_hc_init_kernel<<<8, 256, 0, E->st[0]>>>(E->d_embd[0], res_p[0][sl] + t * 8192);
             }
             if (E->ple_fd >= 0) {
@@ -2957,6 +3330,8 @@ extern "C" void glicc_engine_attach_mtp(GliccEngine* E, const MtpPtrs* mtp) {
     cudaMalloc(&E->d_mtp_res,  8192*4);
     cudaMalloc(&E->d_logits2, (size_t)2 * 248320 * 4);
     cudaMalloc(&E->d_arg2, 8);
+    cudaMalloc(&E->d_logits4, (size_t)4 * 248320 * 4);
+    cudaMalloc(&E->d_arg4, 16);
     cudaMalloc(&E->d_mtp_k_pages, (size_t)KV_MAX_PAGES * sizeof(KvQ8Head*));
     cudaMalloc(&E->d_mtp_v_pages, (size_t)KV_MAX_PAGES * sizeof(KvQ8Head*));
     cudaMemset(E->d_mtp_k_pages, 0, (size_t)KV_MAX_PAGES * sizeof(KvQ8Head*));
@@ -2968,11 +3343,19 @@ extern "C" void glicc_engine_attach_mtp(GliccEngine* E, const MtpPtrs* mtp) {
         if (!E->layers[l].is_full_attn) {
             cudaMalloc(&E->d_ssm_S_snap[l], (size_t)32 * 128 * 128 * 4);
             cudaMalloc(&E->d_conv_hist_snap[l], (size_t)3 * 8192 * 4);
+            E->d_ssm_S_snap4[l][0] = E->d_ssm_S_snap[l];
+            E->d_conv_hist_snap4[l][0] = E->d_conv_hist_snap[l];
+            for (int sl = 1; sl < 3; ++sl) {
+                cudaMalloc(&E->d_ssm_S_snap4[l][sl], (size_t)32 * 128 * 128 * 4);
+                cudaMalloc(&E->d_conv_hist_snap4[l][sl], (size_t)3 * 8192 * 4);
+            }
         }
     }
     if (E->ple_fd >= 0) {
         cudaSetDevice(0);
         cudaMalloc(&E->d_ple_hist9_snap, (size_t)9 * 8192 * 4);
+        E->d_ple_hist9_snap4[0] = E->d_ple_hist9_snap;
+        for (int sl = 1; sl < 3; ++sl) cudaMalloc(&E->d_ple_hist9_snap4[sl], (size_t)9 * 8192 * 4);
     }
 }
 
@@ -3103,6 +3486,23 @@ static void glicc_engine_snapshot_state(GliccEngine* E) {
     memcpy(E->tok_hist_snap, E->tok_hist, sizeof(E->tok_hist));
 }
 
+static void glicc_engine_restore_state_slot(GliccEngine* E, int slot) {
+    for (int l = 0; l < E->n_layers; l++) {
+        int d = E->layers[l].dev;
+        if (!E->layers[l].is_full_attn) {
+            cudaSetDevice(d);
+            cudaMemcpyAsync(E->d_ssm_S[l],     E->d_ssm_S_snap4[l][slot],     (size_t)32 * 128 * 128 * 4, cudaMemcpyDeviceToDevice, E->st[d]);
+            cudaMemcpyAsync(E->d_conv_hist[l], E->d_conv_hist_snap4[l][slot], (size_t)3 * 8192 * 4,       cudaMemcpyDeviceToDevice, E->st[d]);
+        }
+    }
+    if (E->ple_fd >= 0) {
+        cudaSetDevice(0);
+        cudaMemcpyAsync(E->d_ple_hist9, E->d_ple_hist9_snap4[slot], (size_t)9 * 8192 * 4, cudaMemcpyDeviceToDevice, E->st[0]);
+    }
+    memcpy(E->tok_hist, E->tok_hist_snap4[slot], sizeof(E->tok_hist));
+    for (int d = 0; d < 3; d++) { cudaSetDevice(d); cudaStreamSynchronize(E->st[d]); }
+}
+
 static void glicc_engine_restore_state(GliccEngine* E) {
     for (int l = 0; l < E->n_layers; l++) {
         int d = E->layers[l].dev;
@@ -3199,6 +3599,13 @@ __global__ void q4_sample_248k_kernel(const float* __restrict__ logits, const ui
     }
 }
 
+extern "C" void glicc_engine_set_vision(GliccEngine* E, const float* embd_f32, int start_pos, int n_tokens) {
+    if (!E) return;
+    E->h_vis_embd = embd_f32;
+    E->vis_start_pos = start_pos;
+    E->vis_n_tokens = n_tokens;
+}
+
 extern "C" void glicc_engine_set_sampling(GliccEngine* E, float temperature, float top_p, int top_k, float presence_penalty, uint64_t seed) {
     if (!E) return;
     E->s_temp = temperature;
@@ -3212,6 +3619,75 @@ extern "C" void glicc_engine_set_sampling(GliccEngine* E, float temperature, flo
         clock_gettime(CLOCK_MONOTONIC, &ts);
         E->s_rng ^= ((uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec) ^ 0x9e3779b97f4a7c15ULL;
         if (E->s_rng == 0) E->s_rng = 0x9e3779b97f4a7c15ULL;
+    }
+}
+
+__global__ void q4_apply_dry_penalty_kernel(float* __restrict__ logits,
+                                            const int32_t* __restrict__ toks,
+                                            const float* __restrict__ pens,
+                                            int n_dry) {
+    int k = threadIdx.x;
+    if (k < n_dry) {
+        int32_t t = toks[k];
+        if (t >= 0 && t < 248320) logits[t] -= pens[k];
+    }
+}
+
+static inline bool glicc_dry_is_breaker(int32_t tok) {
+    // Qwen BPE common sequence breakers: \n (198), \n\n (271), : (25), " (1), * (9)
+    return tok == 198 || tok == 271 || tok == 25 || tok == 1 || tok == 9;
+}
+
+static inline void glicc_dry_push(GliccEngine* E, int32_t tok) {
+    if (E->h_dry_len < 512) {
+        E->h_dry_hist[E->h_dry_len++] = tok;
+    } else {
+        memmove(E->h_dry_hist, E->h_dry_hist + 1, 511 * sizeof(int32_t));
+        E->h_dry_hist[511] = tok;
+    }
+}
+
+static void glicc_dry_apply_stream(GliccEngine* E, float* d_logits, cudaStream_t st) {
+    if (E->s_temp <= 0.0f || E->h_dry_len < 3) return;
+    const float dry_multiplier = 0.8f;
+    const float dry_base = 1.75f;
+    const int dry_allowed_length = 2;
+    int n = E->h_dry_len;
+    int32_t last_tok = E->h_dry_hist[n - 1];
+    if (glicc_dry_is_breaker(last_tok)) return;
+
+    int32_t h_toks[64];
+    float h_pens[64];
+    int n_dry = 0;
+    for (int i = n - 2; i >= 0; --i) {
+        if (E->h_dry_hist[i] != last_tok) continue;
+        int L = 1;
+        while (L < 32 && (i - L) >= 0 && (n - 1 - L) >= 0 &&
+               E->h_dry_hist[i - L] == E->h_dry_hist[n - 1 - L] &&
+               !glicc_dry_is_breaker(E->h_dry_hist[i - L])) {
+            L++;
+        }
+        if (L >= dry_allowed_length) {
+            int32_t next_tok = E->h_dry_hist[i + 1];
+            float pen = dry_multiplier * powf(dry_base, (float)(L - dry_allowed_length));
+            if (pen > 20.0f) pen = 20.0f;
+            int found = -1;
+            for (int k = 0; k < n_dry; ++k) {
+                if (h_toks[k] == next_tok) { found = k; break; }
+            }
+            if (found >= 0) {
+                if (pen > h_pens[found]) h_pens[found] = pen;
+            } else if (n_dry < 64) {
+                h_toks[n_dry] = next_tok;
+                h_pens[n_dry] = pen;
+                n_dry++;
+            }
+        }
+    }
+    if (n_dry > 0) {
+        cudaMemcpyAsync(E->d_dry_toks, h_toks, (size_t)n_dry * sizeof(int32_t), cudaMemcpyHostToDevice, st);
+        cudaMemcpyAsync(E->d_dry_pens, h_pens, (size_t)n_dry * sizeof(float), cudaMemcpyHostToDevice, st);
+        q4_apply_dry_penalty_kernel<<<1, 64, 0, st>>>(d_logits, E->d_dry_toks, E->d_dry_pens, n_dry);
     }
 }
 
@@ -3234,6 +3710,7 @@ static int32_t glicc_engine_lm_head(GliccEngine* E, const float* d_res_gpu2) {
     q8_1_quant_stream(E->d_mixed[2], E->d_xq2k[2], E->d_xs2k[2], 2048, st);
     dense_gemv_dispatch(E->output_weight_type, E->output_weight_q8, E->d_mixed[2], (const int32_t*)E->d_xq2k[2], E->d_xs2k[2], E->d_logits, 248320, 2048, st);
     if (E->s_temp > 0.0f || E->s_pres_pen > 0.0f) {
+        if (E->s_temp > 0.0f) glicc_dry_apply_stream(E, E->d_logits, st);
         E->s_rng += 0x9e3779b97f4a7c15ULL;
         q4_sample_248k_kernel<<<1, 256, 0, st>>>(E->d_logits, E->d_seen, E->d_recent_cnt, 248320, E->s_temp, E->s_top_k, E->s_top_p, E->s_pres_pen, 1.15f, E->s_rng, E->d_arg);
     } else {
@@ -3243,9 +3720,69 @@ static int32_t glicc_engine_lm_head(GliccEngine* E, const float* d_res_gpu2) {
     cudaMemcpyAsync(&tok, E->d_arg, 4, cudaMemcpyDeviceToHost, st);
     cudaStreamSynchronize(st);
     q4_mark_seen_kernel<<<1, 1, 0, st>>>(E->d_seen, E->d_recent_cnt, E->d_recent64, (E->recent_pos++) & 127, tok);
+    glicc_dry_push(E, tok);
     return tok;
 }
 
+
+
+static void glicc_engine_lm_head_batch4(GliccEngine* E, const float* d_res_b4, int32_t* out_ver4) {
+    cudaSetDevice(2);
+    cudaStream_t st = E->st[2];
+    for (int t = 0; t < 4; t++) {
+        q4_hc_rmsnorm_kernel<<<4, 256, 0, st>>>(d_res_b4 + t*8192, (const float*)E->output_hc_norm_f32, E->b_xn[2] + t*8192, 1e-6f);
+        if (E->output_hc_is_q8) {
+            q8_1_quant_stream(E->b_xn[2] + t*8192, E->d_xq8k[2], E->d_xs8k[2], 8192, st);
+            q8_0_gemv_stream(E->output_hc_down_bf16, (const int32_t*)E->d_xq8k[2], E->d_xs8k[2], E->b_lo[2] + t*256, 256, 8192, st);
+            q4_hc_scale_silu_kernel<<<1, 256, 0, st>>>(E->b_lo[2] + t*256, 256, 256);
+            q8_1_quant_stream(E->b_lo[2] + t*256, E->d_xq512[2], E->d_xs512[2], 256, st);
+            q8_0_gemv_stream(E->output_hc_up_bf16, (const int32_t*)E->d_xq512[2], E->d_xs512[2], E->b_gate[2] + t*8192, 8192, 256, st);
+        } else {
+            q4_bf16_gemv_kernel<<<256, 256, 0, st>>>((const __nv_bfloat16*)E->output_hc_down_bf16, E->b_xn[2] + t*8192, E->b_lo[2] + t*256, 256, 8192);
+            q4_hc_scale_silu_kernel<<<1, 256, 0, st>>>(E->b_lo[2] + t*256, 256, 256);
+            q4_bf16_gemv_kernel<<<8192, 256, 0, st>>>((const __nv_bfloat16*)E->output_hc_up_bf16, E->b_lo[2] + t*256, E->b_gate[2] + t*8192, 8192, 256);
+        }
+        q4_hc_gate_mean_kernel<<<8, 256, 0, st>>>(E->b_xn[2] + t*8192, E->b_gate[2] + t*8192, E->b_mixed[2] + t*2048);
+    }
+    q8_1_quant_stream(E->b_mixed[2], E->b_xq2k[2], E->b_xs2k[2], 4 * 2048, st);
+    dense_gemm_dispatch(2, E->output_weight_type, E->output_weight_q8, E->b_mixed[2], (const int32_t*)E->b_xq2k[2], E->b_xs2k[2], E->d_logits4, 248320, 2048, 4, st);
+    for (int t = 0; t < 4; t++) {
+        float* lg = E->d_logits4 + (size_t)t * 248320;
+        if (E->s_temp > 0.0f || E->s_pres_pen > 0.0f) {
+            if (E->s_temp > 0.0f) glicc_dry_apply_stream(E, lg, st);
+            E->s_rng += 0x9e3779b97f4a7c15ULL;
+            q4_sample_248k_kernel<<<1, 256, 0, st>>>(lg, E->d_seen, E->d_recent_cnt, 248320, E->s_temp, E->s_top_k, E->s_top_p, E->s_pres_pen, 1.15f, E->s_rng, E->d_arg4 + t);
+        } else {
+            argmax_248k_stream(lg, 248320, E->d_arg4 + t, st);
+        }
+    }
+    cudaMemcpyAsync(out_ver4, E->d_arg4, 16, cudaMemcpyDeviceToHost, st);
+    cudaStreamSynchronize(st);
+}
+
+static int glicc_ngram_draft3(const GliccEngine* E, int pos, int32_t cur_tok, int32_t* out3) {
+    if (pos < 4) return 0;
+    int start = (pos > 4096) ? (pos - 4096) : 2;
+    int32_t p1 = E->cached_tokens[pos - 1];
+    int32_t p2 = E->cached_tokens[pos - 2];
+    for (int i = pos - 4; i >= start; --i) {
+        if (E->cached_tokens[i] == cur_tok && E->cached_tokens[i - 1] == p1 && E->cached_tokens[i - 2] == p2) {
+            out3[0] = E->cached_tokens[i + 1];
+            out3[1] = E->cached_tokens[i + 2];
+            out3[2] = E->cached_tokens[i + 3];
+            return 1;
+        }
+    }
+    for (int i = pos - 4; i >= start; --i) {
+        if (E->cached_tokens[i] == cur_tok && E->cached_tokens[i - 1] == p1) {
+            out3[0] = E->cached_tokens[i + 1];
+            out3[1] = E->cached_tokens[i + 2];
+            out3[2] = E->cached_tokens[i + 3];
+            return 1;
+        }
+    }
+    return 0;
+}
 
 static void glicc_engine_lm_head_batch2(GliccEngine* E, const float* d_res_b2, int32_t* out_ver2) {
     cudaSetDevice(2);
@@ -3268,6 +3805,10 @@ static void glicc_engine_lm_head_batch2(GliccEngine* E, const float* d_res_b2, i
     q8_1_quant_stream(E->b_mixed[2], E->b_xq2k[2], E->b_xs2k[2], 2 * 2048, st);
     dense_gemm_dispatch(2, E->output_weight_type, E->output_weight_q8, E->b_mixed[2], (const int32_t*)E->b_xq2k[2], E->b_xs2k[2], E->d_logits2, 248320, 2048, 2, st);
     if (E->s_temp > 0.0f || E->s_pres_pen > 0.0f) {
+        if (E->s_temp > 0.0f) {
+            glicc_dry_apply_stream(E, E->d_logits2, st);
+            glicc_dry_apply_stream(E, E->d_logits2 + 248320, st);
+        }
         E->s_rng += 0x9e3779b97f4a7c15ULL;
         q4_sample_248k_kernel<<<1, 256, 0, st>>>(E->d_logits2,          E->d_seen, E->d_recent_cnt, 248320, E->s_temp, E->s_top_k, E->s_top_p, E->s_pres_pen, 1.15f, E->s_rng, E->d_arg2);
         E->s_rng += 0x9e3779b97f4a7c15ULL;
@@ -3279,6 +3820,7 @@ static void glicc_engine_lm_head_batch2(GliccEngine* E, const float* d_res_b2, i
     cudaMemcpyAsync(out_ver2, E->d_arg2, 8, cudaMemcpyDeviceToHost, st);
     cudaStreamSynchronize(st);
     q4_mark_seen_kernel<<<1, 1, 0, st>>>(E->d_seen, E->d_recent_cnt, E->d_recent64, (E->recent_pos++) & 127, out_ver2[0]);
+    glicc_dry_push(E, out_ver2[0]);
 }
 
 
@@ -3363,19 +3905,20 @@ extern "C" int glicc_engine_generate(GliccEngine* E,
     cudaMemsetAsync(E->d_recent_cnt, 0, 248320, E->st[2]);
     cudaMemsetAsync(E->d_recent64, 0xff, 128 * 4, E->st[2]);
     E->recent_pos = 0;
+    E->h_dry_len = 0;
     if (n_prompt > E->max_ctx - 16) n_prompt = E->max_ctx - 16;
     if (glicc_kv_ensure_pages(E, n_prompt + 16) != 0) return -1;
 
     // Exact-prefix continuation check (saves 100% of prefill on multi-turn omp!)
     int start_pos = 0;
-    if (E->cached_len > 0 && E->cached_len < n_prompt) {
+    if (E->vis_n_tokens == 0 && E->cached_len > 0 && E->cached_len < n_prompt) {
         int match = 1;
         for (int i = 0; i < E->cached_len; i++) {
             if (E->cached_tokens[i] != prompt_tokens[i]) { match = 0; break; }
         }
         if (match) start_pos = E->cached_len;
     }
-    if (start_pos == 0) {
+    if (E->vis_n_tokens == 0 && start_pos == 0) {
         int best_slot = -1;
         int best_len = 0;
         for (int s = 0; s < NUM_RAM_CKPT_SLOTS; s++) {
@@ -3408,7 +3951,8 @@ extern "C" int glicc_engine_generate(GliccEngine* E,
     int ckpt_target = (n_prompt >= 256) ? (n_prompt - 16) : 0;
     int ckpt_saved = 0;
     if (ckpt_target > start_pos) {
-        int next_pos = glicc_engine_prefill_pipelined(E, prompt_tokens, start_pos, ckpt_target, 256, cb, cb_user);
+        int pf_b1 = (ckpt_target - start_pos <= 2048) ? 128 : 256;
+        int next_pos = glicc_engine_prefill_pipelined(E, prompt_tokens, start_pos, ckpt_target, pf_b1, cb, cb_user);
         if (next_pos < 0) {
             printf("  [PREFILL ABORTED] Client disconnected during pipelined prefill!\n");
             E->cached_len = 0;
@@ -3421,7 +3965,8 @@ extern "C" int glicc_engine_generate(GliccEngine* E,
         ckpt_saved = 1;
     }
     if (start_pos + 1 < n_prompt) {
-        int next_pos = glicc_engine_prefill_pipelined(E, prompt_tokens, start_pos, n_prompt - 1, 256, cb, cb_user);
+        int pf_b2 = (n_prompt - 1 - start_pos <= 2048) ? 128 : 256;
+        int next_pos = glicc_engine_prefill_pipelined(E, prompt_tokens, start_pos, n_prompt - 1, pf_b2, cb, cb_user);
         if (next_pos < 0) {
             printf("  [PREFILL ABORTED] Client disconnected during pipelined prefill!\n");
             E->cached_len = 0;
@@ -3439,17 +3984,17 @@ extern "C" int glicc_engine_generate(GliccEngine* E,
         if (pos < n_prompt) cur_tok = prompt_tokens[pos];
         if (glicc_kv_ensure_pages(E, pos + 4) != 0) break;
 
-        // --- Native blk.40 MTP Speculative Decode (Draft 1 -> Batch-2 Verify -> Accept 2 or Rollback!) ---
+        // --- Phase 3 Hybrid: Prompt-Lookup N-Gram (0ms draft) -> blk.40 MTP (1.69ms) -> Fast B=2 Verify (18.8ms) ---
         if (E->has_mtp && pos >= n_prompt && pos + 1 < total_steps) {
             struct timespec m0, m1, m2, m3;
             clock_gettime(CLOCK_MONOTONIC, &m0);
-            int32_t draft_tok = glicc_engine_mtp_draft(E, cur_tok, last_h_gpu2, pos - 1);
+            int32_t draft3[3] = { 0, 0, 0 };
+            int32_t draft_tok = glicc_ngram_draft3(E, pos, cur_tok, draft3)
+                ? draft3[0]
+                : glicc_engine_mtp_draft(E, cur_tok, last_h_gpu2, pos - 1);
             clock_gettime(CLOCK_MONOTONIC, &m1);
             int32_t pair[2] = { cur_tok, draft_tok };
-            // Copy pair into cached_tokens at pos, pos+1 and run Batch-2 verify!
-            int32_t tmp_buf[2] = { pair[0], pair[1] };
-            // glicc_engine_prefill_chunk reads tokens[start_pos + t], so pass (tmp_buf - pos)
-            glicc_engine_prefill_chunk(E, tmp_buf - pos, pos, 2);
+            glicc_engine_prefill_chunk(E, pair - pos, pos, 2);
             clock_gettime(CLOCK_MONOTONIC, &m2);
             int32_t ver_pair[2] = { 0, 0 };
             glicc_engine_lm_head_batch2(E, E->b_res[2], ver_pair);
@@ -3472,7 +4017,6 @@ extern "C" int glicc_engine_generate(GliccEngine* E,
                 if (cb && cb(ver2, cb_user) == 0) break;
                 continue;
             } else {
-                // BUG-3 fix: restore post-t==0 snapshot (0.15 ms D2D) and emit ver1 with ZERO recompute!
                 glicc_engine_restore_state(E);
                 E->cached_len = pos + 1;
                 last_h_gpu2 = E->b_res[2];

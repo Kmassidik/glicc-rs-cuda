@@ -1961,16 +1961,28 @@ __global__ void q4_k_gemv_sm86_top8_kernel(const block_q4_K* __restrict__ W_base
     const float* x_scales = x_scales_base + (size_t)x_idx * (size_t)nb_per_row * 8;
     float* y = y_base + (size_t)tk * (size_t)rows;
 
-    int lane = threadIdx.x & 31;
-    int row = blockIdx.x * 4 + (threadIdx.x >> 5);
-    if (row >= rows) return;
-    const block_q4_K* r = W + (size_t)row * nb_per_row;
-    float acc = 0.0f;
-    for (int b = lane; b < nb_per_row; b += 32) {
-        acc += dot_q4_k_block(r + b, x_q8 + b * 64, x_scales + b * 8);
+    if (nb_per_row == 2) {
+        int sub_lane = threadIdx.x & 1;
+        int row = blockIdx.x * 64 + (threadIdx.x >> 1);
+        if (row >= rows) return;
+        const block_q4_K* r = W + (size_t)row * 2;
+        float acc = dot_q4_k_block(r + sub_lane, x_q8 + sub_lane * 64, x_scales + sub_lane * 8);
+        acc += __shfl_down_sync(0xffffffff, acc, 1);
+        if (sub_lane == 0) y[row] = acc;
+    } else {
+        int sub_lane = threadIdx.x & 7;
+        int row = blockIdx.x * 16 + (threadIdx.x >> 3);
+        if (row >= rows) return;
+        const block_q4_K* r = W + (size_t)row * nb_per_row;
+        float acc = 0.0f;
+        for (int b = sub_lane; b < nb_per_row; b += 8) {
+            acc += dot_q4_k_block(r + b, x_q8 + b * 64, x_scales + b * 8);
+        }
+        acc += __shfl_down_sync(0xffffffff, acc, 4);
+        acc += __shfl_down_sync(0xffffffff, acc, 2);
+        acc += __shfl_down_sync(0xffffffff, acc, 1);
+        if (sub_lane == 0) y[row] = acc;
     }
-    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffff, acc, off);
-    if (lane == 0) y[row] = acc;
 }
 
 __global__ void q5_k_gemv_sm86_top8_kernel(const block_q5_K* __restrict__ W_base,
@@ -2003,7 +2015,8 @@ extern "C" void q4_k_gemv_v6_top8_stream(const void* W_base, const int32_t* d_ex
                                          const int32_t* xq, const float* xs, float* y,
                                          int rows, int cols, int x_batched, cudaStream_t st) {
     int nb = cols / 256;
-    dim3 grid((rows + 3) / 4, 8);
+    int rpb = (nb == 2) ? 64 : 16;
+    dim3 grid((rows + rpb - 1) / rpb, 8);
     q4_k_gemv_sm86_top8_kernel<<<grid, 128, 0, st>>>((const block_q4_K*)W_base, d_exp_idx, xq, xs, y, rows, nb, x_batched);
 }
 
@@ -2011,7 +2024,8 @@ extern "C" void q4_k_gemv_v6_top8_batch_stream(const void* W_base, const int32_t
                                                const int32_t* xq, const float* xs, float* y,
                                                int rows, int cols, int x_per_tk, int B, cudaStream_t st) {
     int nb = cols / 256;
-    dim3 grid((rows + 3) / 4, 8 * B);
+    int rpb = (nb == 2) ? 64 : 16;
+    dim3 grid((rows + rpb - 1) / rpb, 8 * B);
     q4_k_gemv_sm86_top8_kernel<<<grid, 128, 0, st>>>((const block_q4_K*)W_base, d_exp_idx_b, xq, xs, y, rows, nb, x_per_tk);
 }
 
@@ -2126,11 +2140,336 @@ extern "C" void iq3_s_gemv_v6_top8_stream(const void* W_base, const int32_t* d_e
     iq3_s_gemv_sm86_top8_kernel<<<grid, 128, 0, st>>>((const block_iq3_s*)W_base, d_exp_idx, xq, xs, y, rows, nb, x_batched);
 }
 
+
+__device__ __forceinline__ float dot_iq3_s_coop8(const block_iq3_s* __restrict__ blk,
+                                                 const int32_t* __restrict__ x_q8,
+                                                 const float* __restrict__ x_scales,
+                                                 const uint32_t* __restrict__ grid,
+                                                 int ib) {
+    float d_sup = __half2float(*reinterpret_cast<const __half*>(&blk->d));
+    int sc = (blk->scales[ib >> 1] >> ((ib & 1) * 4)) & 0x0f;
+    float dl = d_sup * (1.0f + 2.0f * (float)sc) * x_scales[ib];
+    uint8_t qh_b = blk->qh[ib];
+    int32_t isum = 0;
+    #pragma unroll
+    for (int l = 0; l < 8; l++) {
+        int gidx = (int)blk->qs[ib * 8 + l] | (((int)(qh_b >> l) & 1) << 8);
+        uint32_t g = grid[gidx];
+        uint8_t sb = blk->signs[ib * 4 + (l >> 1)] >> ((l & 1) * 4);
+        int8_t w0 = (int8_t)(g & 0xff);         if (sb & 1) w0 = -w0;
+        int8_t w1 = (int8_t)((g >> 8) & 0xff);  if (sb & 2) w1 = -w1;
+        int8_t w2 = (int8_t)((g >> 16) & 0xff); if (sb & 4) w2 = -w2;
+        int8_t w3 = (int8_t)((g >> 24) & 0xff); if (sb & 8) w3 = -w3;
+        int32_t w4 = ((int32_t)(uint8_t)w0) | (((int32_t)(uint8_t)w1) << 8)
+                   | (((int32_t)(uint8_t)w2) << 16) | (((int32_t)(uint8_t)w3) << 24);
+        isum = __dp4a(w4, x_q8[ib * 8 + l], isum);
+    }
+    return dl * (float)isum;
+}
+
+__device__ __forceinline__ float2 dot_iq3_s_coop8_b2(const block_iq3_s* __restrict__ blk,
+                                                     const int32_t* __restrict__ x_q8_0, const float* __restrict__ x_sc_0,
+                                                     const int32_t* __restrict__ x_q8_1, const float* __restrict__ x_sc_1,
+                                                     const uint32_t* __restrict__ grid,
+                                                     int ib) {
+    float d_sup = __half2float(*reinterpret_cast<const __half*>(&blk->d));
+    int sc = (blk->scales[ib >> 1] >> ((ib & 1) * 4)) & 0x0f;
+    float base_dl = d_sup * (1.0f + 2.0f * (float)sc);
+    uint8_t qh_b = blk->qh[ib];
+    int32_t isum0 = 0, isum1 = 0;
+    #pragma unroll
+    for (int l = 0; l < 8; l++) {
+        int gidx = (int)blk->qs[ib * 8 + l] | (((int)(qh_b >> l) & 1) << 8);
+        uint32_t g = grid[gidx];
+        uint8_t sb = blk->signs[ib * 4 + (l >> 1)] >> ((l & 1) * 4);
+        int8_t w0 = (int8_t)(g & 0xff);         if (sb & 1) w0 = -w0;
+        int8_t w1 = (int8_t)((g >> 8) & 0xff);  if (sb & 2) w1 = -w1;
+        int8_t w2 = (int8_t)((g >> 16) & 0xff); if (sb & 4) w2 = -w2;
+        int8_t w3 = (int8_t)((g >> 24) & 0xff); if (sb & 8) w3 = -w3;
+        int32_t w4 = ((int32_t)(uint8_t)w0) | (((int32_t)(uint8_t)w1) << 8)
+                   | (((int32_t)(uint8_t)w2) << 16) | (((int32_t)(uint8_t)w3) << 24);
+        isum0 = __dp4a(w4, x_q8_0[ib * 8 + l], isum0);
+        isum1 = __dp4a(w4, x_q8_1[ib * 8 + l], isum1);
+    }
+    return make_float2(base_dl * x_sc_0[ib] * (float)isum0, base_dl * x_sc_1[ib] * (float)isum1);
+}
+
+__global__ void __launch_bounds__(128, 6)
+iq3_s_gemv_sm86_top8_b2_dedup_kernel(const block_iq3_s* __restrict__ W_base,
+                                     const int32_t* __restrict__ d_exp_idx,
+                                     const int32_t* __restrict__ x_q8_base,
+                                     const float* __restrict__ x_scales_base,
+                                     float* __restrict__ y_base,
+                                     int rows, int nb_per_row, int x_batched) {
+    int k = blockIdx.y;
+    int exp_id = d_exp_idx[k];
+    int match_k = -1;
+    if (k >= 8) {
+        for (int j = 0; j < 8; ++j) if (d_exp_idx[j] == exp_id) return;
+    } else {
+        for (int j = 8; j < 16; ++j) if (d_exp_idx[j] == exp_id) { match_k = j; break; }
+    }
+    __shared__ uint32_t s_grid[512];
+    for (int i = threadIdx.x; i < 512; i += 128) s_grid[i] = IQ3S_GRID[i];
+    __syncthreads();
+
+    int sub_lane = threadIdx.x & 7;
+    int row = blockIdx.x * 16 + (threadIdx.x >> 3);
+    if (row >= rows) return;
+    const block_iq3_s* r = W_base + ((size_t)exp_id * (size_t)rows + (size_t)row) * (size_t)nb_per_row;
+    int x0 = x_batched ? k : (k >> 3);
+    const int32_t* xq0 = x_q8_base     + (size_t)x0 * (size_t)nb_per_row * 64;
+    const float*   xs0 = x_scales_base + (size_t)x0 * (size_t)nb_per_row * 8;
+    if (match_k >= 0) {
+        int x1 = x_batched ? match_k : (match_k >> 3);
+        const int32_t* xq1 = x_q8_base     + (size_t)x1 * (size_t)nb_per_row * 64;
+        const float*   xs1 = x_scales_base + (size_t)x1 * (size_t)nb_per_row * 8;
+        float acc0 = 0.0f, acc1 = 0.0f;
+        for (int b = 0; b < nb_per_row; ++b) {
+            float2 v = dot_iq3_s_coop8_b2(r + b, xq0 + b * 64, xs0 + b * 8, xq1 + b * 64, xs1 + b * 8, s_grid, sub_lane);
+            acc0 += v.x; acc1 += v.y;
+        }
+        acc0 += __shfl_down_sync(0xffffffff, acc0, 4); acc0 += __shfl_down_sync(0xffffffff, acc0, 2); acc0 += __shfl_down_sync(0xffffffff, acc0, 1);
+        acc1 += __shfl_down_sync(0xffffffff, acc1, 4); acc1 += __shfl_down_sync(0xffffffff, acc1, 2); acc1 += __shfl_down_sync(0xffffffff, acc1, 1);
+        if (sub_lane == 0) {
+            y_base[(size_t)k * rows + row] = acc0;
+            y_base[(size_t)match_k * rows + row] = acc1;
+        }
+    } else {
+        float acc = 0.0f;
+        for (int b = 0; b < nb_per_row; ++b) {
+            acc += dot_iq3_s_coop8(r + b, xq0 + b * 64, xs0 + b * 8, s_grid, sub_lane);
+        }
+        acc += __shfl_down_sync(0xffffffff, acc, 4); acc += __shfl_down_sync(0xffffffff, acc, 2); acc += __shfl_down_sync(0xffffffff, acc, 1);
+        if (sub_lane == 0) y_base[(size_t)k * rows + row] = acc;
+    }
+}
+
+__global__ void iq3_s_gemv_sm86_top8_b4_dedup_kernel(const block_iq3_s* __restrict__, const int32_t* __restrict__, const int32_t* __restrict__, const float* __restrict__, float* __restrict__, int, int, int);
 extern "C" void iq3_s_gemv_v6_top8_batch_stream(const void* W_base, const int32_t* d_exp_idx_b,
                                                 const int32_t* xq, const float* xs, float* y,
                                                 int rows, int cols, int x_per_tk, int B, cudaStream_t st) {
     int nb = cols / 256;
-    int rpb = (nb == 2) ? 64 : 16;
-    dim3 grid((rows + rpb - 1) / rpb, 8 * B);
-    iq3_s_gemv_sm86_top8_kernel<<<grid, 128, 0, st>>>((const block_iq3_s*)W_base, d_exp_idx_b, xq, xs, y, rows, nb, x_per_tk);
+    if (B == 2) {
+        dim3 grid((rows + 15) / 16, 16);
+        iq3_s_gemv_sm86_top8_b2_dedup_kernel<<<grid, 128, 0, st>>>((const block_iq3_s*)W_base, d_exp_idx_b, xq, xs, y, rows, nb, x_per_tk);
+    } else if (B == 4) {
+        dim3 grid((rows + 15) / 16, 32);
+        iq3_s_gemv_sm86_top8_b4_dedup_kernel<<<grid, 128, 0, st>>>((const block_iq3_s*)W_base, d_exp_idx_b, xq, xs, y, rows, nb, x_per_tk);
+    } else {
+        int rpb = (nb == 2) ? 64 : 16;
+        dim3 grid((rows + rpb - 1) / rpb, 8 * B);
+        iq3_s_gemv_sm86_top8_kernel<<<grid, 128, 0, st>>>((const block_iq3_s*)W_base, d_exp_idx_b, xq, xs, y, rows, nb, x_per_tk);
+    }
+}
+
+
+// ---- Fused B=2 Expert-Dedup MoE (gate + up + SwiGLU + Q8_1) for IQ3_S & Q4_K ----
+__device__ __forceinline__ void quant32_smem_to_q8(const float* s_val, int8_t* xq_dst, float* xs_dst, int lane) {
+    float v = s_val[lane];
+    float amax = fabsf(v);
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, off));
+    float sc = amax / 127.0f;
+    float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    int q = __float2int_rn(v * inv);
+    if (q > 127) q = 127; if (q < -127) q = -127;
+    xq_dst[lane] = (int8_t)q;
+    if (lane == 0) *xs_dst = sc;
+}
+
+__global__ void __launch_bounds__(256, 4)
+iq3_s_moe_fused_gate_up_swiglu_q8_b2_kernel(
+    const block_iq3_s* __restrict__ W_gate_base,
+    const block_iq3_s* __restrict__ W_up_base,
+    const int32_t* __restrict__ d_exp_idx,
+    const int32_t* __restrict__ x_q8_base,
+    const float* __restrict__ x_scales_base,
+    int8_t* __restrict__ out_xq,
+    float* __restrict__ out_xs,
+    int rows, int nb_per_row)
+{
+    int k = blockIdx.y;
+    int exp_id = d_exp_idx[k];
+    int match_k = -1;
+    if (k >= 8) {
+        for (int j = 0; j < 8; ++j) if (d_exp_idx[j] == exp_id) return;
+    } else {
+        for (int j = 8; j < 16; ++j) if (d_exp_idx[j] == exp_id) { match_k = j; break; }
+    }
+    __shared__ uint32_t s_grid[512];
+    __shared__ float s_sw0[32], s_sw1[32];
+    for (int i = threadIdx.x; i < 512; i += 256) s_grid[i] = IQ3S_GRID[i];
+    __syncthreads();
+
+    int sub_lane = threadIdx.x & 7;
+    int local_r  = threadIdx.x >> 3; // 0..31 (exact 1 Q8_1 block!)
+    int row      = blockIdx.x * 32 + local_r;
+    if (row >= rows) return;
+
+    size_t row_off = ((size_t)exp_id * (size_t)rows + (size_t)row) * (size_t)nb_per_row;
+    const block_iq3_s* rg = W_gate_base + row_off;
+    const block_iq3_s* ru = W_up_base   + row_off;
+    int x0 = k >> 3;
+    const int32_t* xq0 = x_q8_base     + (size_t)x0 * (size_t)nb_per_row * 64;
+    const float*   xs0 = x_scales_base + (size_t)x0 * (size_t)nb_per_row * 8;
+
+    if (match_k >= 0) {
+        int x1 = match_k >> 3;
+        const int32_t* xq1 = x_q8_base     + (size_t)x1 * (size_t)nb_per_row * 64;
+        const float*   xs1 = x_scales_base + (size_t)x1 * (size_t)nb_per_row * 8;
+        float g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
+        for (int b = 0; b < nb_per_row; ++b) {
+            float2 vg = dot_iq3_s_coop8_b2(rg + b, xq0 + b * 64, xs0 + b * 8, xq1 + b * 64, xs1 + b * 8, s_grid, sub_lane);
+            float2 vu = dot_iq3_s_coop8_b2(ru + b, xq0 + b * 64, xs0 + b * 8, xq1 + b * 64, xs1 + b * 8, s_grid, sub_lane);
+            g0 += vg.x; g1 += vg.y; u0 += vu.x; u1 += vu.y;
+        }
+        g0 += __shfl_down_sync(0xffffffff, g0, 4); g0 += __shfl_down_sync(0xffffffff, g0, 2); g0 += __shfl_down_sync(0xffffffff, g0, 1);
+        g1 += __shfl_down_sync(0xffffffff, g1, 4); g1 += __shfl_down_sync(0xffffffff, g1, 2); g1 += __shfl_down_sync(0xffffffff, g1, 1);
+        u0 += __shfl_down_sync(0xffffffff, u0, 4); u0 += __shfl_down_sync(0xffffffff, u0, 2); u0 += __shfl_down_sync(0xffffffff, u0, 1);
+        u1 += __shfl_down_sync(0xffffffff, u1, 4); u1 += __shfl_down_sync(0xffffffff, u1, 2); u1 += __shfl_down_sync(0xffffffff, u1, 1);
+        if (sub_lane == 0) {
+            s_sw0[local_r] = (g0 / (1.0f + expf(-g0))) * u0;
+            s_sw1[local_r] = (g1 / (1.0f + expf(-g1))) * u1;
+        }
+        __syncthreads();
+        if (threadIdx.x < 32) {
+            int blk_idx = blockIdx.x;
+            quant32_smem_to_q8(s_sw0, out_xq + ((size_t)k * rows + blk_idx * 32), out_xs + ((size_t)k * (rows / 32) + blk_idx), threadIdx.x);
+        } else if (threadIdx.x < 64) {
+            int blk_idx = blockIdx.x;
+            quant32_smem_to_q8(s_sw1, out_xq + ((size_t)match_k * rows + blk_idx * 32), out_xs + ((size_t)match_k * (rows / 32) + blk_idx), threadIdx.x - 32);
+        }
+    } else {
+        float g0 = 0.0f, u0 = 0.0f;
+        for (int b = 0; b < nb_per_row; ++b) {
+            g0 += dot_iq3_s_coop8(rg + b, xq0 + b * 64, xs0 + b * 8, s_grid, sub_lane);
+            u0 += dot_iq3_s_coop8(ru + b, xq0 + b * 64, xs0 + b * 8, s_grid, sub_lane);
+        }
+        g0 += __shfl_down_sync(0xffffffff, g0, 4); g0 += __shfl_down_sync(0xffffffff, g0, 2); g0 += __shfl_down_sync(0xffffffff, g0, 1);
+        u0 += __shfl_down_sync(0xffffffff, u0, 4); u0 += __shfl_down_sync(0xffffffff, u0, 2); u0 += __shfl_down_sync(0xffffffff, u0, 1);
+        if (sub_lane == 0) s_sw0[local_r] = (g0 / (1.0f + expf(-g0))) * u0;
+        __syncthreads();
+        if (threadIdx.x < 32) {
+            int blk_idx = blockIdx.x;
+            quant32_smem_to_q8(s_sw0, out_xq + ((size_t)k * rows + blk_idx * 32), out_xs + ((size_t)k * (rows / 32) + blk_idx), threadIdx.x);
+        }
+    }
+}
+
+extern "C" void iq3_s_moe_fused_gate_up_swiglu_q8_b2_stream(
+    const void* W_gate, const void* W_up, const int32_t* d_exp_idx,
+    const int32_t* xq, const float* xs, int8_t* out_xq, float* out_xs,
+    int rows, int cols, cudaStream_t st)
+{
+    dim3 grid((rows + 31) / 32, 16);
+    iq3_s_moe_fused_gate_up_swiglu_q8_b2_kernel<<<grid, 256, 0, st>>>(
+        (const block_iq3_s*)W_gate, (const block_iq3_s*)W_up, d_exp_idx, xq, xs, out_xq, out_xs, rows, cols / 256);
+}
+
+
+__global__ void __launch_bounds__(256, 4)
+iq3_s_moe_fused_gate_up_swiglu_q8_b4_kernel(
+    const block_iq3_s* __restrict__ W_gate_base,
+    const block_iq3_s* __restrict__ W_up_base,
+    const int32_t* __restrict__ d_exp_idx,
+    const int32_t* __restrict__ x_q8_base,
+    const float* __restrict__ x_scales_base,
+    int8_t* __restrict__ out_xq,
+    float* __restrict__ out_xs,
+    int rows, int nb_per_row)
+{
+    int k = blockIdx.y; // 0..31
+    int exp_id = d_exp_idx[k];
+    for (int j = 0; j < k; ++j) if (d_exp_idx[j] == exp_id) return;
+    int slots[4]; int n_m = 0;
+    for (int j = k; j < 32; ++j) if (d_exp_idx[j] == exp_id && n_m < 4) slots[n_m++] = j;
+
+    __shared__ uint32_t s_grid[512];
+    __shared__ float s_sw[4][32];
+    for (int i = threadIdx.x; i < 512; i += 256) s_grid[i] = IQ3S_GRID[i];
+    __syncthreads();
+
+    int sub_lane = threadIdx.x & 7;
+    int local_r  = threadIdx.x >> 3;
+    int row      = blockIdx.x * 32 + local_r;
+    if (row >= rows) return;
+
+    size_t row_off = ((size_t)exp_id * (size_t)rows + (size_t)row) * (size_t)nb_per_row;
+    const block_iq3_s* rg = W_gate_base + row_off;
+    const block_iq3_s* ru = W_up_base   + row_off;
+    float gv[4] = {0,0,0,0}, uv[4] = {0,0,0,0};
+    for (int b = 0; b < nb_per_row; ++b) {
+        const block_iq3_s* bg = rg + b;
+        const block_iq3_s* bu = ru + b;
+        for (int m = 0; m < n_m; ++m) {
+            int xm = slots[m] >> 3;
+            const int32_t* xqm = x_q8_base     + (size_t)xm * (size_t)nb_per_row * 64 + b * 64;
+            const float*   xsm = x_scales_base + (size_t)xm * (size_t)nb_per_row * 8  + b * 8;
+            gv[m] += dot_iq3_s_coop8(bg, xqm, xsm, s_grid, sub_lane);
+            uv[m] += dot_iq3_s_coop8(bu, xqm, xsm, s_grid, sub_lane);
+        }
+    }
+    for (int m = 0; m < n_m; ++m) {
+        float g = gv[m], u = uv[m];
+        g += __shfl_down_sync(0xffffffff, g, 4); g += __shfl_down_sync(0xffffffff, g, 2); g += __shfl_down_sync(0xffffffff, g, 1);
+        u += __shfl_down_sync(0xffffffff, u, 4); u += __shfl_down_sync(0xffffffff, u, 2); u += __shfl_down_sync(0xffffffff, u, 1);
+        if (sub_lane == 0) s_sw[m][local_r] = (g / (1.0f + expf(-g))) * u;
+    }
+    __syncthreads();
+    int w = threadIdx.x >> 5;
+    int l = threadIdx.x & 31;
+    if (w < n_m) {
+        int sk = slots[w];
+        quant32_smem_to_q8(s_sw[w], out_xq + ((size_t)sk * rows + blockIdx.x * 32), out_xs + ((size_t)sk * (rows / 32) + blockIdx.x), l);
+    }
+}
+
+__global__ void __launch_bounds__(128, 6)
+iq3_s_gemv_sm86_top8_b4_dedup_kernel(
+    const block_iq3_s* __restrict__ W_base,
+    const int32_t* __restrict__ d_exp_idx,
+    const int32_t* __restrict__ x_q8_base,
+    const float* __restrict__ x_scales_base,
+    float* __restrict__ y_base,
+    int rows, int nb_per_row, int x_batched)
+{
+    int k = blockIdx.y; // 0..31
+    int exp_id = d_exp_idx[k];
+    for (int j = 0; j < k; ++j) if (d_exp_idx[j] == exp_id) return;
+    int slots[4]; int n_m = 0;
+    for (int j = k; j < 32; ++j) if (d_exp_idx[j] == exp_id && n_m < 4) slots[n_m++] = j;
+
+    __shared__ uint32_t s_grid[512];
+    for (int i = threadIdx.x; i < 512; i += 128) s_grid[i] = IQ3S_GRID[i];
+    __syncthreads();
+
+    int sub_lane = threadIdx.x & 7;
+    int row = blockIdx.x * 16 + (threadIdx.x >> 3);
+    if (row >= rows) return;
+    const block_iq3_s* r = W_base + ((size_t)exp_id * (size_t)rows + (size_t)row) * (size_t)nb_per_row;
+    float acc[4] = {0,0,0,0};
+    for (int b = 0; b < nb_per_row; ++b) {
+        const block_iq3_s* blk = r + b;
+        for (int m = 0; m < n_m; ++m) {
+            int xm = x_batched ? slots[m] : (slots[m] >> 3);
+            const int32_t* xqm = x_q8_base     + (size_t)xm * (size_t)nb_per_row * 64 + b * 64;
+            const float*   xsm = x_scales_base + (size_t)xm * (size_t)nb_per_row * 8  + b * 8;
+            acc[m] += dot_iq3_s_coop8(blk, xqm, xsm, s_grid, sub_lane);
+        }
+    }
+    for (int m = 0; m < n_m; ++m) {
+        float a = acc[m];
+        a += __shfl_down_sync(0xffffffff, a, 4); a += __shfl_down_sync(0xffffffff, a, 2); a += __shfl_down_sync(0xffffffff, a, 1);
+        if (sub_lane == 0) y_base[(size_t)slots[m] * rows + row] = a;
+    }
+}
+
+extern "C" void iq3_s_moe_fused_gate_up_swiglu_q8_b4_stream(
+    const void* W_gate, const void* W_up, const int32_t* d_exp_idx,
+    const int32_t* xq, const float* xs, int8_t* out_xq, float* out_xs,
+    int rows, int cols, cudaStream_t st)
+{
+    dim3 grid((rows + 31) / 32, 32);
+    iq3_s_moe_fused_gate_up_swiglu_q8_b4_kernel<<<grid, 256, 0, st>>>(
+        (const block_iq3_s*)W_gate, (const block_iq3_s*)W_up, d_exp_idx, xq, xs, out_xq, out_xs, rows, cols / 256);
 }

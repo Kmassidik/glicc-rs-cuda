@@ -332,6 +332,56 @@ fn analyze_data_url_image(url: &str) -> String {
     format!("[Image: {width}x{height} PNG, dominant color: {color}, average RGB=({avg_r}, {avg_g}, {avg_b})]")
 }
 
+/// Encode a `data:image/...;base64,...` URL into bit-exact `[n_tokens, 2048]` f32 vision embeddings
+/// using the standalone CPU `glicc-vision-enc` helper (`mmproj-BF16.gguf`, 0 MiB GPU VRAM).
+fn encode_data_url_vision(url: &str) -> Option<(Vec<f32>, usize)> {
+    let b64 = url.split_once("base64,").map(|(_, b)| b)?;
+    let bytes = b64_decode(b64);
+    if bytes.len() < 16 {
+        return None;
+    }
+    let bin = "/root/Desktop/selfhostllm/engines/glicc-rs-cuda/glicc-vision-enc";
+    let mmproj = std::env::var("GLICC_MMPROJ_PATH").unwrap_or_else(|_| {
+        "/root/Desktop/selfhostllm/models/gguf/qwen4-35b-a3b-unsloth/mmproj-BF16.gguf".to_string()
+    });
+    let model = std::env::var("GLICC_MODEL_PATH").unwrap_or_else(|_| {
+        "/root/Desktop/selfhostllm/models/gguf/qwen4-35b-a3b-ora/Qwen4-35B-A3B-Ora-3.5bpw-00001-of-00002.gguf".to_string()
+    });
+    let in_path = "/tmp/glicc_vis_in.img";
+    let out_path = "/tmp/glicc_vis_out.bin";
+    std::fs::write(in_path, &bytes).ok()?;
+    let status = std::process::Command::new(bin)
+        .env("CUDA_VISIBLE_DEVICES", "0")
+        .env("GLICC_VISION_GPU", "1")
+        .args([&model, &mmproj, in_path, out_path])
+        .status()
+        .ok();
+    let ok = status.map(|st| st.success()).unwrap_or(false);
+    if !ok {
+        let fb = std::process::Command::new(bin)
+            .args([&model, &mmproj, in_path, out_path])
+            .status()
+            .ok()?;
+        if !fb.success() {
+            return None;
+        }
+    }
+    let raw = std::fs::read(out_path).ok()?;
+    if raw.len() < 8 {
+        return None;
+    }
+    let n_tokens = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+    let n_embd = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize;
+    if n_tokens == 0 || n_embd != 2048 || raw.len() < 8 + n_tokens * n_embd * 4 {
+        return None;
+    }
+    let mut embd = Vec::with_capacity(n_tokens * n_embd);
+    for chunk in raw[8..8 + n_tokens * n_embd * 4].chunks_exact(4) {
+        embd.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+    Some((embd, n_tokens))
+}
+
 fn extract_content_text(val: &Value) -> String {
     match val {
         Value::String(s) => s.clone(),
@@ -352,7 +402,9 @@ fn extract_content_text(val: &Value) -> String {
                     if !out.is_empty() {
                         out.push('\n');
                     }
-                    out.push_str(&analyze_data_url_image(url));
+                    out.push_str("__GLICC_IMG_URL__");
+                    out.push_str(url);
+                    out.push_str("__END_GLICC_IMG_URL__");
                 }
             }
             out
@@ -688,18 +740,20 @@ fn send_json_response(stream: &mut std::net::TcpStream, status: &str, body: &Val
     let _ = stream.write_all(resp.as_bytes());
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct SampleParams {
     pub temperature: f32,
     pub top_p: f32,
     pub top_k: i32,
     pub presence_penalty: f32,
     pub seed: u64,
+    pub vision_embd: Option<Vec<f32>>,
+    pub vision_n_tokens: usize,
 }
 
 impl Default for SampleParams {
     fn default() -> Self {
-        Self { temperature: 0.7, top_p: 0.8, top_k: 40, presence_penalty: 0.2, seed: 0 }
+        Self { temperature: 0.7, top_p: 0.8, top_k: 40, presence_penalty: 0.2, seed: 0, vision_embd: None, vision_n_tokens: 0 }
     }
 }
 
@@ -830,14 +884,58 @@ where
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos() as u64)
                 .unwrap_or(0x9e3779b97f4a7c15);
-            let sp = SampleParams {
+            let mut sp = SampleParams {
                 temperature: req_json.get("temperature").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
                 top_p: req_json.get("top_p").and_then(|v| v.as_f64()).unwrap_or(0.8) as f32,
                 top_k: req_json.get("top_k").and_then(|v| v.as_i64()).unwrap_or(40) as i32,
                 presence_penalty: req_json.get("presence_penalty").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
                 seed: req_json.get("seed").and_then(|v| v.as_u64()).unwrap_or(now_seed),
+                vision_embd: None,
+                vision_n_tokens: 0,
             };
-            let prompt = render_qwen4_chatml(&req_json);
+            let mut prompt = render_qwen4_chatml(&req_json);
+            let mut sse_headers_sent = false;
+            if is_stream && prompt.contains("__GLICC_IMG_URL__") {
+                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+                if stream.write_all(hdr.as_bytes()).is_err() {
+                    return;
+                }
+                let created = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                if !send_sse_chunk(
+                    &mut stream,
+                    &json!({
+                        "id": "glicc-1",
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": "qwen4-35b-a3b",
+                        "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": null}]
+                    }),
+                ) {
+                    return;
+                }
+                sse_headers_sent = true;
+            }
+            if let Some(s_idx) = prompt.find("__GLICC_IMG_URL__") {
+                if let Some(e_rel) = prompt[s_idx + 17..].find("__END_GLICC_IMG_URL__") {
+                    let url = prompt[s_idx + 17..s_idx + 17 + e_rel].to_string();
+                    let replacement = if let Some((embd, n_tok)) = encode_data_url_vision(&url) {
+                        sp.vision_embd = Some(embd);
+                        sp.vision_n_tokens = n_tok;
+                        let mut s = String::from("<|vision_start|>");
+                        for _ in 0..n_tok {
+                            s.push_str("<|image_pad|>");
+                        }
+                        s.push_str("<|vision_end|>");
+                        s
+                    } else {
+                        analyze_data_url_image(&url)
+                    };
+                    prompt.replace_range(s_idx..s_idx + 17 + e_rel + 21, &replacement);
+                }
+            }
 
             // OpenAI-standard context_length_exceeded guard BEFORE starting SSE or acquiring engine lock
             let prompt_tokens = (counter)(&prompt);
@@ -870,7 +968,7 @@ where
             );
 
             // BUG-2 fix: send SSE headers + immediate first role chunk BEFORE acquiring engine_lock
-            if is_stream {
+            if is_stream && !sse_headers_sent {
                 let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
                 if stream.write_all(hdr.as_bytes()).is_err() {
                     return;

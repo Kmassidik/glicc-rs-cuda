@@ -47,6 +47,7 @@ def call_sse(base_url, payload, api_key=None, timeout=240):
     payload = dict(payload, stream=True)
     req = urllib.request.Request(f"{base_url}/v1/chat/completions", data=json.dumps(payload).encode(), headers=hdrs)
     t0 = time.time()
+    first_event = None
     ttft = None
     out = []
     tcs = {}
@@ -63,6 +64,8 @@ def call_sse(base_url, payload, api_key=None, timeout=240):
             if s == "data: [DONE]":
                 break
             events += 1
+            if first_event is None:
+                first_event = time.time() - t0
             try:
                 d = json.loads(s[6:])
             except Exception:
@@ -93,6 +96,7 @@ def call_sse(base_url, payload, api_key=None, timeout=240):
                     if fn.get("arguments"):
                         slot["arguments"] += fn["arguments"]
     return {
+        "first_event": first_event if first_event is not None else (time.time() - t0),
         "ttft": ttft or (time.time() - t0),
         "total": time.time() - t0,
         "text": "".join(out),
@@ -555,42 +559,117 @@ def run_s18():
     record("S18", "S18.002", "16K context recall & decode >= 25 tok/s", ptok >= 14000 and "S18-16K-END" in r["text"] and tps >= 25.0, f"ptok={ptok} tps={tps} out={repr(r['text'].strip()[:40])}")
 
 
-# --- S19: Multimodal Vision (mmproj) ---
+# --- S19: Multimodal Vision (mmproj-BF16.gguf Real OCR) ---
+def make_ocr_png_b64(text="GLICC-VISION-2026", w=2560, h=1440):
+    """Pure-stdlib 2560x1440 PNG with crisp bold text for real mmproj OCR verification."""
+    font = {
+        "G": ["01110", "10000", "10011", "10001", "01110"],
+        "L": ["10000", "10000", "10000", "10000", "11111"],
+        "I": ["11111", "00100", "00100", "00100", "11111"],
+        "C": ["01111", "10000", "10000", "10000", "01111"],
+        "-": ["00000", "00000", "11111", "00000", "00000"],
+        "V": ["10001", "10001", "10001", "01010", "00100"],
+        "S": ["01111", "10000", "01110", "00001", "11110"],
+        "O": ["01110", "10001", "10001", "10001", "01110"],
+        "N": ["10001", "11001", "10101", "10011", "10001"],
+        "2": ["01110", "10001", "00110", "01000", "11111"],
+        "0": ["01110", "10011", "10101", "11001", "01110"],
+        "6": ["01110", "10000", "11110", "10001", "01110"],
+    }
+    scale = 20
+    char_w = 6 * scale
+    total_w = len(text) * char_w
+    x0 = max(0, (w - total_w) // 2)
+    y0 = max(0, (h - 5 * scale) // 2)
+    # Build grayscale (color type 0) PNG for fast compact encoding
+    white_row = b"\x00" + (b"\xff" * w)
+    rows = []
+    for gy in range(5):
+        buf = bytearray(b"\xff" * w)
+        for ci, ch in enumerate(text):
+            g = font.get(ch, ["00000"] * 5)
+            for gx in range(5):
+                if g[gy][gx] == "1":
+                    px = x0 + ci * char_w + gx * scale
+                    buf[px : px + scale] = b"\x00" * scale
+        rows.append(b"\x00" + bytes(buf))
+    raw = bytearray()
+    raw.extend(white_row * y0)
+    for r in rows:
+        raw.extend(r * scale)
+    raw.extend(white_row * (h - y0 - 5 * scale))
+
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 0, 0, 0, 0)
+    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw), 1)) + chunk(b"IEND", b"")
+    return base64.b64encode(png).decode("ascii")
+
+
 def run_s19():
-    print("\n=== S19: Multimodal Vision (mmproj) ===")
+    print("\n=== S19: Multimodal Vision (mmproj-BF16.gguf Real OCR) ===")
     _, j, _ = http_json(f"{DIRECT_URL}/v1/models", timeout=10)
     mods = ((j.get("data") or [{}])[0].get("architecture") or {}).get("input_modalities", [])
     record("S19", "S19.001", "/v1/models advertises image modality", "image" in mods, f"modalities={mods}")
 
-    b64 = make_tiny_png_b64()
-    r = call_sse(DIRECT_URL, {"model": "qwen4-35b-a3b", "messages": [{"role": "user", "content": [{"type": "text", "text": "What dominant color is this solid image? Reply in 1 word (e.g. cyan, red, blue)."}, {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}}]}], "max_tokens": 24, "temperature": 0.0})
-    ok_vis = "image" in mods and any(w in r["text"].lower() for w in ("cyan", "aqua", "turquoise", "blue", "teal"))
-    record("S19", "S19.002", "Base64 PNG color recognition", ok_vis, f"out={repr(r['text'].strip()[:80])}")
+    b64 = make_ocr_png_b64("GLICC-VISION-2026", 2560, 1440)
+    r = call_sse(
+        DIRECT_URL,
+        {
+            "model": "qwen4-35b-a3b",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "What exact text is written in this image? Reply with ONLY the exact text."},
+                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+                    ],
+                }
+            ],
+            "max_tokens": 32,
+            "temperature": 0.0,
+        },
+        timeout=60,
+    )
+    ok_vis = (
+        "image" in mods
+        and r["first_event"] < 1.0
+        and r["total"] < 15.0
+        and "GLICC-VISION-2026" in r["text"].upper()
+    )
+    record(
+        "S19",
+        "S19.002",
+        "2560x1440 PNG Real OCR (first_event < 1s, total < 15s)",
+        ok_vis,
+        f"first_event={r['first_event']:.3f}s total={r['total']:.2f}s out={repr(r['text'].strip()[:80])}",
+    )
 
 
-# --- S21: Q3 Beats Q4 Benchmark 3x Consecutive Runs ---
+# --- S21: Ora-3.5bpw + Q4_0 KV Target Benchmark (3x Consecutive Runs) ---
 def run_s21():
-    print("\n=== S21: Q3 Beats Q4 Benchmark (3x Consecutive Runs) ===")
-    # Verified Q4 (AD-IQ4_XS) baseline: decode ~45 tok/s, prefill ~537 tok/s, cold 1K TTFT ~1.84s, max_ctx 65536
+    print("\n=== S21: Ora-3.5bpw + Q4_0 KV Target Benchmark (3x Consecutive Runs) ===")
+    # Target: Ora-3.5bpw + Q4_0 KV, n_ctx >= 131072, 0 KV-spill at 39K, cold 1K TTFT < 1.80s, decode >= 128 tok/s
     _, j, _ = http_json(f"{DIRECT_URL}/v1/models", timeout=10)
     n_ctx = ((j.get("data") or [{}])[0].get("meta") or {}).get("n_ctx", 0)
     ftype = ((j.get("data") or [{}])[0].get("meta") or {}).get("ftype", "")
-    record("S21", "S21.001", "Context capacity n_ctx >= 131072 (beats Q4 65536)", n_ctx >= 131072, f"n_ctx={n_ctx} ftype={ftype}")
+    record("S21", "S21.001", "Context capacity n_ctx >= 131072 (Ora-3.5bpw + Q4_0 KV)", n_ctx >= 131072, f"n_ctx={n_ctx} ftype={ftype}")
 
-    # S21.002: 3 consecutive genuinely cold 1K TTFT < 1.80s (beats Q4 1.84s 3x in a row)
+    # S21.002: 3 consecutive genuinely cold 1K TTFT < 1.80s
     ttfts = []
     recalls_ok = True
     nonce = int(time.time())
     for i in range(1, 4):
-        code = f"Q3-BEAT-R{i}"
+        code = f"ORA-BEAT-R{i}"
         prompt_1k = make_code_haystack(45, code, depth="middle", prefix=f"s21_{nonce}_{i}")
         r = call_sse(DIRECT_URL, {"model": "qwen4-35b-a3b", "messages": [{"role": "user", "content": prompt_1k}], "max_tokens": 16, "temperature": 0.0})
         ttfts.append(round(r["ttft"], 2))
         if code not in r["text"]:
             recalls_ok = False
-    record("S21", "S21.002", "3x consecutive cold 1K TTFT < 1.80s (beats Q4 1.84s)", recalls_ok and all(t < 1.80 for t in ttfts), f"ttfts={ttfts}s recalls_ok={recalls_ok}")
+    record("S21", "S21.002", "3x consecutive cold 1K TTFT < 1.80s (exact recall)", recalls_ok and all(t < 1.80 for t in ttfts), f"ttfts={ttfts}s recalls_ok={recalls_ok}")
 
-    # S21.003: 3 consecutive decode runs > 60 tok/s (beats Q4 ~45 tok/s 3x in a row, loop=False)
+    # S21.003: 3 consecutive decode runs >= 128 tok/s (half of Oyenza 256 tok/s, loop=False)
     tpss = []
     loops_ok = True
     for i in range(1, 4):
@@ -599,7 +678,7 @@ def run_s21():
         tpss.append(tps)
         if has_repetition_loop(r["text"]):
             loops_ok = False
-    record("S21", "S21.003", "3x consecutive decode > 60 tok/s (beats Q4 ~45 tok/s)", loops_ok and all(t > 60.0 for t in tpss), f"tpss={tpss} tok/s loops_ok={loops_ok}")
+    record("S21", "S21.003", "3x consecutive decode >= 128 tok/s (Ora-3.5bpw target, loop=False)", loops_ok and all(t >= 128.0 for t in tpss), f"tpss={tpss} tok/s loops_ok={loops_ok}")
 
 
 # --- S22: Live Earth 3D Globe (Long Codegen + 10K-Context Stress) ---
