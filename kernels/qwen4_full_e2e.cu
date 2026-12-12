@@ -101,6 +101,58 @@ extern "C" void iq3_s_moe_fused_gate_up_swiglu_q8_b4_stream(const void* W_gate, 
 extern "C" void iq2_s_moe_fused_gate_up_swiglu_q8_b4_stream(const void* W_gate, const void* W_up, const int32_t* d_exp_idx, const int32_t* xq, const float* xs, int8_t* out_xq, float* out_xs, int rows, int cols, cudaStream_t st);
 extern "C" void iq3_xxs_moe_fused_gate_up_swiglu_q8_b4_stream(const void* W_gate, const void* W_up, const int32_t* d_exp_idx, const int32_t* xq, const float* xs, int8_t* out_xq, float* out_xs, int rows, int cols, cudaStream_t st);
 
+extern "C" void iq3_s_moe_fused_down_combine_b2_stream(const void*, const int32_t*, const float*, const int32_t*, const float*, const float*, const float*, const float*, float*, cudaStream_t);
+extern "C" void iq2_s_moe_fused_down_combine_b2_stream(const void*, const int32_t*, const float*, const int32_t*, const float*, const float*, const float*, const float*, float*, cudaStream_t);
+extern "C" void iq3_xxs_moe_fused_down_combine_b2_stream(const void*, const int32_t*, const float*, const int32_t*, const float*, const float*, const float*, const float*, float*, cudaStream_t);
+
+// Launch A: Single-kernel fused router GEMV (2048x256) + softmax + top-8 (B=2, 1 block per token)
+__global__ void q4_router_softmax_top8_b2_kernel(
+    const float* __restrict__ W,        // [256, 2048]
+    const float* __restrict__ x_b,      // [2, 2048]
+    int32_t* __restrict__ ti_b,         // [2, 8]
+    float* __restrict__ tw_b)           // [2, 8]
+{
+    __shared__ float sx[2048];
+    __shared__ float sm[256];
+    int t = blockIdx.x; // 0 or 1
+    int e = threadIdx.x; // 0..255
+    const float4* x4 = reinterpret_cast<const float4*>(x_b + (size_t)t * 2048);
+    float4* sx4 = reinterpret_cast<float4*>(sx);
+    sx4[e]       = x4[e];
+    sx4[e + 256] = x4[e + 256];
+    __syncthreads();
+
+    const float4* w4 = reinterpret_cast<const float4*>(W + (size_t)e * 2048);
+    float acc = 0.0f;
+    #pragma unroll 4
+    for (int i = 0; i < 512; ++i) {
+        float4 wv = w4[i];
+        float4 xv = sx4[i];
+        acc += wv.x*xv.x + wv.y*xv.y + wv.z*xv.z + wv.w*xv.w;
+    }
+    sm[e] = acc;
+    __syncthreads();
+
+    if (e == 0) {
+        float mx = sm[0];
+        for (int i = 1; i < 256; ++i) if (sm[i] > mx) mx = sm[i];
+        float sum = 0.0f;
+        for (int i = 0; i < 256; ++i) { sm[i] = expf(sm[i] - mx); sum += sm[i]; }
+        float inv = 1.0f / sum;
+        for (int i = 0; i < 256; ++i) sm[i] *= inv;
+        int32_t* ti = ti_b + t * 8;
+        float*   tw = tw_b + t * 8;
+        float wsum = 0.0f;
+        for (int k = 0; k < 8; ++k) {
+            int best = 0; float bv = -1.0f;
+            for (int i = 0; i < 256; ++i) { if (sm[i] > bv) { bv = sm[i]; best = i; } }
+            ti[k] = best; tw[k] = bv; wsum += bv; sm[best] = -1.0f;
+        }
+        float winv = 1.0f / wsum;
+        for (int k = 0; k < 8; ++k) tw[k] *= winv;
+    }
+}
+
 static inline void dense_gemv_dispatch(int ggml_type, const void* W, const float* x_f32,
                                        const int32_t* xq, const float* xs, float* y,
                                        int rows, int cols, cudaStream_t st) {
@@ -608,6 +660,76 @@ __global__ void q4_ssm_norm_gated_kernel(float* __restrict__ out, const float* _
 }
 
 // === BUG-4 BATCHED PREFILL KERNELS (64 KB SRAM Fused DeltaNet + Batched HC) ===
+
+// ---- Fused HC RMSNorm + Q8_1 Quant & Fused HC Scale+SiLU + Q8_1 Quant (-320 launches/step) ----
+__global__ void q4_hc_rmsnorm_q8_batch_kernel(
+    const float* __restrict__ x, const float* __restrict__ w,
+    float* __restrict__ out, int8_t* __restrict__ xq, float* __restrict__ xs,
+    float eps, int B)
+{
+    int c = blockIdx.x; // 0..3
+    int t = blockIdx.y; // 0..B-1
+    if (t >= B) return;
+    size_t base = (size_t)t * 8192 + (size_t)c * 2048;
+    const float* xc = x + base;
+    const float* wc = w + c * 2048;
+    float* oc = out + base;
+    int8_t* xqc = xq + base;
+    float*  xsc = xs + (base >> 5);
+
+    __shared__ float wsum[8];
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    float local = 0.0f;
+    for (int i = threadIdx.x; i < 2048; i += 256) { float v = xc[i]; local += v * v; }
+    for (int off = 16; off > 0; off >>= 1) local += __shfl_down_sync(0xffffffff, local, off);
+    if (lane == 0) wsum[wid] = local;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float tot = 0.0f;
+        for (int i = 0; i < 8; ++i) tot += wsum[i];
+        wsum[0] = rsqrtf(tot / 2048.0f + eps);
+    }
+    __syncthreads();
+    float inv = wsum[0];
+
+    for (int blk = wid; blk < 64; blk += 8) {
+        int i = blk * 32 + lane;
+        float y = xc[i] * inv * wc[i];
+        oc[i] = y;
+        float amax = fabsf(y);
+        for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, off));
+        float sc = amax / 127.0f;
+        float qinv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        int q = __float2int_rn(y * qinv);
+        if (q > 127) q = 127; if (q < -127) q = -127;
+        xqc[i] = (int8_t)q;
+        if (lane == 0) xsc[blk] = sc;
+    }
+}
+
+__global__ void q4_hc_scale_silu_q8_batch_kernel(
+    float* __restrict__ b_lo, int8_t* __restrict__ b_xq512, float* __restrict__ b_xs512, int B)
+{
+    int t = blockIdx.x;
+    if (t >= B) return;
+    int i = threadIdx.x; // 0..255
+    float* lo = b_lo + (size_t)t * 260;
+    float v = lo[i] * 0.25f;
+    v = v / (1.0f + expf(-v));
+    lo[i] = v;
+    if (i < 4) lo[256 + i] *= 0.25f;
+
+    float amax = fabsf(v);
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, off));
+    float sc = amax / 127.0f;
+    float qinv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    int q = __float2int_rn(v * qinv);
+    if (q > 127) q = 127; if (q < -127) q = -127;
+    b_xq512[(size_t)t * 256 + i] = (int8_t)q;
+    if ((i & 31) == 0) b_xs512[(size_t)t * 8 + (i >> 5)] = sc;
+}
+
 __global__ void q4_hc_rmsnorm_batch_kernel(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ out, float eps, int B) {
     int c = blockIdx.x; // 0..3
     int t = blockIdx.y; // 0..B-1
@@ -2855,19 +2977,16 @@ static void glicc_engine_prefill_chunk(GliccEngine* E, const int32_t* tokens, in
         bool p2 = (B == 2 && prof_b2 == 2 && (l == 0 || l == 3));
         cudaEvent_t pe[8];
         if (p2) { for (int i = 0; i < 8; ++i) cudaEventCreate(&pe[i]); cudaEventRecord(pe[0], E->st[d]); }
-        // A. HC Pre-Attn (batched Q8_0!)
-        q4_hc_rmsnorm_batch_kernel<<<dim3(4, B), 256, 0, E->st[d]>>>(E->b_res[d], (const float*)L.hc_attn_norm, E->b_xn[d], 1e-6f, B);
+        // A. HC Pre-Attn (fused RMSNorm+Q8_1 & fused Scale+SiLU+Q8_1!)
         if (B >= 8) {
+            q4_hc_rmsnorm_batch_kernel<<<dim3(4, B), 256, 0, E->st[d]>>>(E->b_res[d], (const float*)L.hc_attn_norm, E->b_xn[d], 1e-6f, B);
             q8_0_gemm_cublas_stream(d, L.hc_attn_down_inject, E->b_xn[d], E->b_lo[d], 260, 8192, B, E->st[d]);
             q4_hc_scale_silu_pack_kernel<<<B, 256, 0, E->st[d]>>>(E->b_lo[d], E->b_eg[d], B);
             q8_0_gemm_cublas_stream(d, L.hc_attn_up, E->b_eg[d], E->b_gate[d], 8192, 256, B, E->st[d]);
         } else {
-            q8_1_quant_stream(E->b_xn[d], E->b_xq8k[d], E->b_xs8k[d], B * 8192, E->st[d]);
+            q4_hc_rmsnorm_q8_batch_kernel<<<dim3(4, B), 256, 0, E->st[d]>>>(E->b_res[d], (const float*)L.hc_attn_norm, E->b_xn[d], E->b_xq8k[d], E->b_xs8k[d], 1e-6f, B);
             q8_0_gemm_batch_stream(L.hc_attn_down_inject, (const int32_t*)E->b_xq8k[d], E->b_xs8k[d], E->b_lo[d], 260, 8192, B, E->st[d]);
-            for (int t = 0; t < B; t++) {
-                q4_hc_scale_silu_kernel<<<2, 256, 0, E->st[d]>>>(E->b_lo[d] + t*260, 256, 260);
-                q8_1_quant_stream(E->b_lo[d] + t*260, E->b_xq512[d] + t*256, E->b_xs512[d] + t*8, 256, E->st[d]);
-            }
+            q4_hc_scale_silu_q8_batch_kernel<<<B, 256, 0, E->st[d]>>>(E->b_lo[d], E->b_xq512[d], E->b_xs512[d], B);
             q8_0_gemm_batch_stream(L.hc_attn_up, (const int32_t*)E->b_xq512[d], E->b_xs512[d], E->b_gate[d], 8192, 256, B, E->st[d]);
         }
         q4_hc_gate_mean_batch_kernel<<<dim3(8, B), 256, 0, E->st[d]>>>(E->b_xn[d], E->b_gate[d], E->b_mixed[d], B);
@@ -2961,19 +3080,16 @@ static void glicc_engine_prefill_chunk(GliccEngine* E, const int32_t* tokens, in
         q4_hc_combine_batch_kernel<<<dim3(8, B), 256, 0, E->st[d]>>>(E->b_res[d], E->b_ao[d], E->b_lo[d], B);
 
         if (p2) cudaEventRecord(pe[2], E->st[d]);
-        // C. HC Pre-FFN (batched Q8_0!)
-        q4_hc_rmsnorm_batch_kernel<<<dim3(4, B), 256, 0, E->st[d]>>>(E->b_res[d], (const float*)L.hc_ffn_norm, E->b_xn[d], 1e-6f, B);
+        // C. HC Pre-FFN (fused RMSNorm+Q8_1 & fused Scale+SiLU+Q8_1!)
         if (B >= 8) {
+            q4_hc_rmsnorm_batch_kernel<<<dim3(4, B), 256, 0, E->st[d]>>>(E->b_res[d], (const float*)L.hc_ffn_norm, E->b_xn[d], 1e-6f, B);
             q8_0_gemm_cublas_stream(d, L.hc_ffn_down_inject, E->b_xn[d], E->b_lo[d], 260, 8192, B, E->st[d]);
             q4_hc_scale_silu_pack_kernel<<<B, 256, 0, E->st[d]>>>(E->b_lo[d], E->b_eg[d], B);
             q8_0_gemm_cublas_stream(d, L.hc_ffn_up, E->b_eg[d], E->b_gate[d], 8192, 256, B, E->st[d]);
         } else {
-            q8_1_quant_stream(E->b_xn[d], E->b_xq8k[d], E->b_xs8k[d], B * 8192, E->st[d]);
+            q4_hc_rmsnorm_q8_batch_kernel<<<dim3(4, B), 256, 0, E->st[d]>>>(E->b_res[d], (const float*)L.hc_ffn_norm, E->b_xn[d], E->b_xq8k[d], E->b_xs8k[d], 1e-6f, B);
             q8_0_gemm_batch_stream(L.hc_ffn_down_inject, (const int32_t*)E->b_xq8k[d], E->b_xs8k[d], E->b_lo[d], 260, 8192, B, E->st[d]);
-            for (int t = 0; t < B; t++) {
-                q4_hc_scale_silu_kernel<<<2, 256, 0, E->st[d]>>>(E->b_lo[d] + t*260, 256, 260);
-                q8_1_quant_stream(E->b_lo[d] + t*260, E->b_xq512[d] + t*256, E->b_xs512[d] + t*8, 256, E->st[d]);
-            }
+            q4_hc_scale_silu_q8_batch_kernel<<<B, 256, 0, E->st[d]>>>(E->b_lo[d], E->b_xq512[d], E->b_xs512[d], B);
             q8_0_gemm_batch_stream(L.hc_ffn_up, (const int32_t*)E->b_xq512[d], E->b_xs512[d], E->b_gate[d], 8192, 256, B, E->st[d]);
         }
         q4_hc_gate_mean_batch_kernel<<<dim3(8, B), 256, 0, E->st[d]>>>(E->b_xn[d], E->b_gate[d], E->b_mixed[d], B);
@@ -3761,23 +3877,27 @@ static void glicc_engine_lm_head_batch4(GliccEngine* E, const float* d_res_b4, i
 }
 
 static int glicc_ngram_draft3(const GliccEngine* E, int pos, int32_t cur_tok, int32_t* out3) {
-    if (pos < 4) return 0;
-    int start = (pos > 4096) ? (pos - 4096) : 2;
+    if (pos < 5) return 0;
+    int start = (pos > 16384) ? (pos - 16384) : 3;
     int32_t p1 = E->cached_tokens[pos - 1];
     int32_t p2 = E->cached_tokens[pos - 2];
+    int32_t p3 = E->cached_tokens[pos - 3];
+    // 4-gram -> 3-gram -> 2-gram
+    for (int i = pos - 4; i >= start; --i) {
+        if (E->cached_tokens[i] == cur_tok && E->cached_tokens[i - 1] == p1 && E->cached_tokens[i - 2] == p2 && E->cached_tokens[i - 3] == p3) {
+            out3[0] = E->cached_tokens[i + 1]; out3[1] = E->cached_tokens[i + 2]; out3[2] = E->cached_tokens[i + 3];
+            return 1;
+        }
+    }
     for (int i = pos - 4; i >= start; --i) {
         if (E->cached_tokens[i] == cur_tok && E->cached_tokens[i - 1] == p1 && E->cached_tokens[i - 2] == p2) {
-            out3[0] = E->cached_tokens[i + 1];
-            out3[1] = E->cached_tokens[i + 2];
-            out3[2] = E->cached_tokens[i + 3];
+            out3[0] = E->cached_tokens[i + 1]; out3[1] = E->cached_tokens[i + 2]; out3[2] = E->cached_tokens[i + 3];
             return 1;
         }
     }
     for (int i = pos - 4; i >= start; --i) {
         if (E->cached_tokens[i] == cur_tok && E->cached_tokens[i - 1] == p1) {
-            out3[0] = E->cached_tokens[i + 1];
-            out3[1] = E->cached_tokens[i + 2];
-            out3[2] = E->cached_tokens[i + 3];
+            out3[0] = E->cached_tokens[i + 1]; out3[1] = E->cached_tokens[i + 2]; out3[2] = E->cached_tokens[i + 3];
             return 1;
         }
     }

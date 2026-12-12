@@ -1,6 +1,6 @@
 # `glicc-rs-cuda` — Complete Automated Test Suite Specification (`S01`–`S22`)
 
-> **Verification Status (2026-12-13, `Ora-3.5bpw` + `Q4_0` Dynamic Paged KV + Phase 3 Hybrid N-Gram/MTP):** **`S19` 2/2 PASS** (`2560×1440` PNG OCR `first_event=0.196s`, `total=2.81s`, exact `'GLICC-VISION-2026'`, `suite_20261213_015825.json`) + **`S21` 1/3 PASS** (`n_ctx=262144`, `ttfts=[2.73, 2.70, 2.70]s`, **`tpss=[72.39, 69.01, 67.70] tok/s`**, `loops_ok=True`, local SSE `79.25 tok/s`, `suite_20261213_034558.json`) + **`S22` 2/3 PASS** (`S22.001` `62.10 tok/s` over `8,193` tok, `S22.002` PASS `12,031 tok @ 55.84 tok/s`, `S22.003` PASS `30,280 tok` pure-VRAM `Q4_0` KV @ **`45.51 tok/s`**, exact `'TURN2-SPILL-OK'`, `suite_20261213_015813.json`) + prior full `--fast` `S01`–`S18` (`suite_20261210_224649.json`) + `S20` `ALL PROOFS CHECK`.
+> **Verification Status (2026-12-13, `Ora-3.5bpw` + `Q4_0` Dynamic Paged KV + HC Fusion & 16K N-Gram/MTP):** **`S19` 2/2 PASS** (`2560×1440` PNG OCR `first_event=0.196s`, `total=2.81s`, exact `'GLICC-VISION-2026'`, `suite_20261213_015825.json`) + **`S21` 1/3 PASS** (`n_ctx=262144`, `ttfts=[2.82, 2.69, 2.75]s`, **`tpss=[74.13, 72.91, 73.51] tok/s`** `avg 73.52`, `loops_ok=True`, local SSE **`81.46 tok/s`**, `suite_20261213_040018.json`) + **`S22` 2/3 PASS** (`S22.001` `62.10 tok/s` over `8,193` tok, `S22.002` PASS `12,031 tok @ 55.84 tok/s`, `S22.003` PASS `30,280 tok` pure-VRAM `Q4_0` KV @ **`45.51 tok/s`**, exact `'TURN2-SPILL-OK'`, `suite_20261213_015813.json`) + prior full `--fast` `S01`–`S18` (`suite_20261210_224649.json`) + `S20` `ALL PROOFS CHECK`.
 > Every checklist box below starts unchecked (`- [ ]`) until verified against a live run of `tests/run_suite.py` AND formal proof verification of [`test.bend`](./test.bend). Zero un-run or stale passes may remain marked `[x]`.
 >
 > **Rule:** No build of `glicc-rs-cuda` may be declared ready for office deployment until **100% of blocker suites (`S01`–`S22`, culminating in the `S22` Production Release Gate) pass** with exact saved telemetry (`tok/s`, `ttft_ms`, `vram_mib`, `prompt_tokens`, `completion_tokens`) and machine-checked Bend proofs (`ALL PROOFS CHECK`).
@@ -229,11 +229,11 @@ Static type-and-proof verification using Bend 2 (`bend test.bend --check-only` a
 
 ## S21 — `Ora-3.5bpw` + `Q4_0` KV Target Benchmark (3× Consecutive Runs) (3 Cases)
 
-**Target (`Ora-3.5bpw` + `Q4_0` Dynamic Paged KV + Phase 3 Hybrid N-Gram/MTP):** `n_ctx >= 131K`, `0` KV-spill at `39K`, `cold 1K TTFT < 1.80s`, decode `>= 128 tok/s` (half of Oyenza's `256 tok/s`). Latest run (`suite_20261213_034558.json`, 20.3s): **1/3 PASS** (3/3 clean `loops_ok=True`, local SSE **`79.25 tok/s`**).
+**Target (`Ora-3.5bpw` + `Q4_0` Dynamic Paged KV + HC Fusion & 16K N-Gram/MTP):** `n_ctx >= 131K`, `0` KV-spill at `39K`, `cold 1K TTFT < 1.80s`, decode `>= 128 tok/s` (half of Oyenza's `256 tok/s`). Latest run (`suite_20261213_040018.json`, 19.6s): **1/3 PASS** (3/3 clean `loops_ok=True`, `avg 73.52 tok/s` remote, local SSE **`81.46 tok/s`**, `total=21.26ms`).
 
 - [x] **S21.001 Extended Context Capacity (`n_ctx >= 131072`):** `GET /v1/models` advertises `meta.n_ctx >= 131072` (measured `n_ctx=262144` via `Q4_0` Dynamic Paged KV + pinned host RAM spill, `8.07 GiB` free VRAM at boot, `0` KV spill at `39K`).
-- [ ] **S21.002 3× Consecutive Cold `1K` TTFT `< 1.80s`:** Three consecutive uncached `~1K`-token haystack runs each complete TTFT in `< 1.80s` with exact needle recall (measured on `Ora-3.5bpw`: `ttfts=[2.73, 2.70, 2.70]s`, `recalls_ok=True` on ~1,584-tok haystack + Tailscale RTT).
-- [ ] **S21.003 3× Consecutive Decode `>= 128 tok/s`:** Three consecutive 256-token `omp`-preset generations each sustain `>= 128.0 tok/s` with `has_repetition_loop == False` (measured on `Ora-3.5bpw`: **`tpss=[72.39, 69.01, 67.70] tok/s`**, `loops_ok=True` 3/3 clean; local SSE `79.25 tok/s`).
+- [ ] **S21.002 3× Consecutive Cold `1K` TTFT `< 1.80s`:** Three consecutive uncached `~1K`-token haystack runs each complete TTFT in `< 1.80s` with exact needle recall (measured on `Ora-3.5bpw`: `ttfts=[2.82, 2.69, 2.75]s`, `recalls_ok=True` on ~1,584-tok haystack + Tailscale RTT).
+- [ ] **S21.003 3× Consecutive Decode `>= 128 tok/s`:** Three consecutive 256-token `omp`-preset generations each sustain `>= 128.0 tok/s` with `has_repetition_loop == False` (measured on `Ora-3.5bpw`: **`tpss=[74.13, 72.91, 73.51] tok/s`**, `avg 73.52 tok/s`, `loops_ok=True` 3/3 clean; local SSE **`81.46 tok/s`**).
 
 ---
 
