@@ -38,7 +38,7 @@ flowchart LR
     SRV --> G0["GPU 0 (sm_86 8 GB)<br/>Layers 0..13 + PLE"]
     G0 -->|"8 KB/tok PCIe"| G1["GPU 1 (sm_86 8 GB)<br/>Layers 14..26"]
     G1 -->|"8 KB/tok PCIe"| G2["GPU 2 (sm_86 8 GB)<br/>Layers 27..39 + blk.40 MTP + lm_head"]
-    G2 -->|"Overflow > 24K"| RAM["128 GB Host RAM<br/>Zero-Copy Pinned KV Spill + 20B PLE"]
+    G2 -->|"Overflow > VRAM"| RAM["128 GB Host RAM<br/>Zero-Copy Pinned KV Spill + 20B PLE"]
 ```
 
 Key subsystems (see [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) for full technical details):
