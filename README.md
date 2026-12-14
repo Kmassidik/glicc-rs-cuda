@@ -23,8 +23,17 @@ Serving a frontier 35B Mixture-of-Experts model (`Qwen4-35B-A3B`, 8 of 256 exper
 
 | Model / Quant | KV Cache | Startup Free VRAM | Decode Speed | Long Context / Peak |
 | :--- | :--- | :--- | :--- | :--- |
-| **`Ora-3.5bpw`** (`Qwen4-35B-A3B`) | `Q4_0` Dynamic Paged | **8.07 GiB** free at boot | **81.46 tok/s** SSE (`1.50–1.66s` cold 1K TTFT) | **0 KV spill at 30K–39K ctx @ `45.51 tok/s`**; **`2.60s`** `2560×1440` Vision OCR |
+| **`Ora-3.5bpw`** (`Qwen4-35B-A3B`) | `Q4_0` Dynamic Paged | **8.07 GiB** aggregate (`3.21 / 1.93 / 2.93 GiB`) | **81.46 tok/s** SSE (`1.50–1.66s` cold 1K TTFT) | **0 KV spill at 30K–39K ctx @ `45.51 tok/s`**; **`2.60s`** `2560×1440` Vision OCR |
 | **`AD-IQ4_XS`** (`Qwen4-35B-A3B`) | `Q8_0` Dynamic Paged + Pinned RAM Spill | `401–735 MiB` / GPU | **45–54 tok/s** short; **40.13 tok/s** sustained over `16,385` tok (`1.60s` TTFT) | **30.3K ctx** pinned-RAM spill (`0` `[KV-OOM]`); **59.03 tok/s** 10-user gateway peak (`S13`) |
+
+### Before vs. After (`Ora-3.5bpw` + `Q4_0` KV)
+
+| Metric | Baseline | Optimized |
+| :--- | :---: | :---: |
+| **B=2 Step Latency** | `52.70 ms` | **`21.26 ms`** (`2.48×`) |
+| **Effective Throughput (SSE, incl. MTP)** | `35–39 tok/s` | **`81.46 tok/s`** |
+| **Cold 1K-Token TTFT** | `2.65–2.89 s` | **`1.50–1.66 s`** |
+| **PLE Page-Fault Overhead** | `5.47 ms` | **`0.07 ms`** (`78×`) |
 
 ---
 
