@@ -43,6 +43,7 @@ typedef ncclResult_t (*pfn_ncclCommInitAll)(ncclComm_t*, int, const int*);
 typedef ncclResult_t (*pfn_ncclGroupStart)();
 typedef ncclResult_t (*pfn_ncclGroupEnd)();
 typedef ncclResult_t (*pfn_ncclAllReduce)(const void*, void*, size_t, int, int, ncclComm_t, cudaStream_t);
+typedef ncclResult_t (*pfn_ncclBroadcast)(const void*, void*, size_t, int, int, ncclComm_t, cudaStream_t);
 
 struct NcclRuntime {
     void* handle;
@@ -50,6 +51,7 @@ struct NcclRuntime {
     pfn_ncclGroupStart  group_start;
     pfn_ncclGroupEnd    group_end;
     pfn_ncclAllReduce   all_reduce;
+    pfn_ncclBroadcast   broadcast;
     ncclComm_t          comms[3];
     bool                enabled;
 };
@@ -74,6 +76,7 @@ static void nccl_try_init(NcclRuntime& nc) {
     nc.group_start   = (pfn_ncclGroupStart) dlsym(nc.handle, "ncclGroupStart");
     nc.group_end     = (pfn_ncclGroupEnd)   dlsym(nc.handle, "ncclGroupEnd");
     nc.all_reduce    = (pfn_ncclAllReduce)  dlsym(nc.handle, "ncclAllReduce");
+    nc.broadcast     = (pfn_ncclBroadcast)  dlsym(nc.handle, "ncclBroadcast");
     if (!nc.comm_init_all || !nc.group_start || !nc.group_end || !nc.all_reduce) return;
     int devs[3] = {0, 1, 2};
     ncclResult_t r = nc.comm_init_all(nc.comms, 3, devs);
@@ -1573,108 +1576,146 @@ __global__ void muse_sdpa_gated_q8_kernel(
     }
 }
 
-// ---- Split-K FlashDecoding for 16K-32K Global Attention (B <= 16, !is_swa, pos0 >= 1024) ----
-// Launches 16 splits across sequence length -> 384 blocks saturating all 38 SMs on RTX 3060 Ti!
-static constexpr int MUSE_FLASH_SPLIT_K = 16;
-
-__global__ void muse_flash_decode_splitk_kernel(
+// ---- GQA-Fused Multi-Token Split-K FlashDecoding (All Q heads sharing kv_h + 4 tokens/tile share 1 KV load!) ----
+// Cuts GDDR6 KV cache reads by 6x while saturating all 38 SMs across BOTH Global (32 splits) and SWA (8 splits) layers!
+__global__ void muse_gqa_flash_decode_splitk_kernel(
     const float*  __restrict__ Q,       // [B, n_q, 128]
     const __half* __restrict__ k_cache, // [max_slots, 2, 128]
     const __half* __restrict__ v_cache, // [max_slots, 2, 128]
-    float*        __restrict__ part,    // [SPLIT_K, B, n_q, 130] (reuses free d_ffn_up!)
-    int n_q, int q_head_off, int pos0, int B
+    float*        __restrict__ part,    // [n_splits, B, n_q, 130] (reuses free d_ffn_up!)
+    int n_q, int q_head_off, int pos0, int max_slots, bool is_swa, int B
 ) {
     __shared__ __half s_K[16][128];
     __shared__ __half s_V[16][128];
 
-    int h      = blockIdx.x;
-    int b_base = blockIdx.y * 8;
-    int sk     = blockIdx.z;
-    int tid    = threadIdx.x;
-    int wid    = tid >> 5;
-    int lane   = tid & 31;
-    int b      = b_base + wid;
-    int b_end  = min(B - 1, b_base + 7);
+    int grp      = blockIdx.x;
+    int b_base   = blockIdx.y * 4;
+    int sk       = blockIdx.z;
+    int n_splits = gridDim.z;
+    int tid      = threadIdx.x; // 0..383 (12 warps)
+    int wid      = tid >> 5;
+    int lane     = tid & 31;
 
-    int global_h = q_head_off + h;
-    int kv_h     = global_h >> 4;
-    int pos_max  = pos0 + b_end;
-    int my_pos   = pos0 + b;
+    int split_local = 16 - q_head_off;
+    int h_start, h_count;
+    if (split_local > 0 && split_local < n_q) {
+        h_start = (grp == 0) ? 0 : split_local;
+        h_count = (grp == 0) ? split_local : (n_q - split_local);
+    } else {
+        h_start = 0;
+        h_count = n_q;
+    }
+    int h    = h_start + wid;
+    int kv_h = (q_head_off + h_start) >> 4;
 
-    int total_tiles  = (pos_max + 1 + 15) >> 4;
-    int tiles_per_sk = (total_tiles + MUSE_FLASH_SPLIT_K - 1) / MUSE_FLASH_SPLIT_K;
-    int t_begin      = sk * tiles_per_sk * 16;
-    int t_limit      = min(pos_max + 1, (sk + 1) * tiles_per_sk * 16);
+    int b_end     = min(B - 1, b_base + 3);
+    int win_begin = is_swa ? max(0, (pos0 + b_base) - (max_slots - 1)) : 0;
+    int win_end   = (pos0 + b_end) + 1;
+    int win_len   = win_end - win_begin;
 
-    float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
-    if (b < B) {
-        const float* qp = Q + ((size_t)b * n_q + h) * 128;
-        q0 = qp[lane];
-        q1 = qp[lane + 32];
-        q2 = qp[lane + 64];
-        q3 = qp[lane + 96];
+    int total_tiles  = (win_len + 15) >> 4;
+    int tiles_per_sk = (total_tiles + n_splits - 1) / n_splits;
+    int t_begin      = win_begin + sk * tiles_per_sk * 16;
+    int t_limit      = min(win_end, win_begin + (sk + 1) * tiles_per_sk * 16);
+
+    float q0[4], q1[4], q2[4], q3[4];
+    float m_max[4], l_sum[4], acc0[4], acc1[4], acc2[4], acc3[4];
+    int my_pos[4], my_start[4];
+
+    #pragma unroll
+    for (int j = 0; j < 4; j++) {
+        int bj = b_base + j;
+        my_pos[j]   = pos0 + bj;
+        my_start[j] = is_swa ? max(0, my_pos[j] - (max_slots - 1)) : 0;
+        m_max[j] = -1e30f;
+        l_sum[j] = 0.0f;
+        acc0[j] = 0.0f; acc1[j] = 0.0f; acc2[j] = 0.0f; acc3[j] = 0.0f;
+        if (wid < h_count && bj < B) {
+            const float* qp = Q + ((size_t)bj * n_q + h) * 128;
+            q0[j] = qp[lane];
+            q1[j] = qp[lane + 32];
+            q2[j] = qp[lane + 64];
+            q3[j] = qp[lane + 96];
+        } else {
+            q0[j] = 0.0f; q1[j] = 0.0f; q2[j] = 0.0f; q3[j] = 0.0f;
+        }
     }
 
     const float scale = 0.08838834764831845f;
-    float m_max = -1e30f;
-    float l_sum = 0.0f;
-    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
 
     for (int t0 = t_begin; t0 < t_limit; t0 += 16) {
         int t_len = min(16, t_limit - t0);
-        for (int idx = tid; idx < t_len * 64; idx += 256) {
-            int ti = idx >> 6;
-            int h2 = idx & 63;
-            int t  = t0 + ti;
-            const __half2* ks = reinterpret_cast<const __half2*>(k_cache + ((size_t)t * MUSE_N_HEAD_KV + kv_h) * 128);
-            const __half2* vs = reinterpret_cast<const __half2*>(v_cache + ((size_t)t * MUSE_N_HEAD_KV + kv_h) * 128);
+        for (int idx = tid; idx < t_len * 64; idx += 384) {
+            int ti   = idx >> 6;
+            int h2   = idx & 63;
+            int t    = t0 + ti;
+            int slot = is_swa ? (t % max_slots) : t;
+            const __half2* ks = reinterpret_cast<const __half2*>(k_cache + ((size_t)slot * MUSE_N_HEAD_KV + kv_h) * 128);
+            const __half2* vs = reinterpret_cast<const __half2*>(v_cache + ((size_t)slot * MUSE_N_HEAD_KV + kv_h) * 128);
             reinterpret_cast<__half2*>(s_K[ti])[h2] = ks[h2];
             reinterpret_cast<__half2*>(s_V[ti])[h2] = vs[h2];
         }
         __syncthreads();
 
-        if (b < B) {
+        if (wid < h_count) {
             for (int ti = 0; ti < t_len; ti++) {
                 int t = t0 + ti;
-                if (t > my_pos) continue;
-                float dot = q0 * __half2float(s_K[ti][lane])
-                          + q1 * __half2float(s_K[ti][lane + 32])
-                          + q2 * __half2float(s_K[ti][lane + 64])
-                          + q3 * __half2float(s_K[ti][lane + 96]);
-                dot = warp_reduce_sum(dot);
-                float score = __shfl_sync(0xFFFFFFFFu, dot, 0) * scale;
-                float m_new = fmaxf(m_max, score);
-                float alpha = expf(m_max - m_new);
-                float p_w   = expf(score - m_new);
-                l_sum = l_sum * alpha + p_w;
-                acc0  = acc0  * alpha + p_w * __half2float(s_V[ti][lane]);
-                acc1  = acc1  * alpha + p_w * __half2float(s_V[ti][lane + 32]);
-                acc2  = acc2  * alpha + p_w * __half2float(s_V[ti][lane + 64]);
-                acc3  = acc3  * alpha + p_w * __half2float(s_V[ti][lane + 96]);
-                m_max = m_new;
+                float k0 = __half2float(s_K[ti][lane]);
+                float k1 = __half2float(s_K[ti][lane + 32]);
+                float k2 = __half2float(s_K[ti][lane + 64]);
+                float k3 = __half2float(s_K[ti][lane + 96]);
+                float v0 = __half2float(s_V[ti][lane]);
+                float v1 = __half2float(s_V[ti][lane + 32]);
+                float v2 = __half2float(s_V[ti][lane + 64]);
+                float v3 = __half2float(s_V[ti][lane + 96]);
+
+                #pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    int bj = b_base + j;
+                    if (bj < B && t >= my_start[j] && t <= my_pos[j]) {
+                        float dot = q0[j] * k0 + q1[j] * k1 + q2[j] * k2 + q3[j] * k3;
+                        dot = warp_reduce_sum(dot);
+                        float score = __shfl_sync(0xFFFFFFFFu, dot, 0) * scale;
+                        float m_new = fmaxf(m_max[j], score);
+                        float alpha = expf(m_max[j] - m_new);
+                        float p_w   = expf(score - m_new);
+                        l_sum[j] = l_sum[j] * alpha + p_w;
+                        acc0[j]  = acc0[j]  * alpha + p_w * v0;
+                        acc1[j]  = acc1[j]  * alpha + p_w * v1;
+                        acc2[j]  = acc2[j]  * alpha + p_w * v2;
+                        acc3[j]  = acc3[j]  * alpha + p_w * v3;
+                        m_max[j] = m_new;
+                    }
+                }
             }
         }
         __syncthreads();
     }
 
-    if (b < B) {
-        float* dst = part + (((size_t)sk * B + b) * n_q + h) * 130;
-        if (lane == 0) {
-            dst[0] = m_max;
-            dst[1] = l_sum;
+    if (wid < h_count) {
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            int bj = b_base + j;
+            if (bj < B) {
+                float* dst = part + (((size_t)sk * B + bj) * n_q + h) * 130;
+                if (lane == 0) {
+                    dst[0] = m_max[j];
+                    dst[1] = l_sum[j];
+                }
+                dst[2 + lane]      = acc0[j];
+                dst[2 + lane + 32] = acc1[j];
+                dst[2 + lane + 64] = acc2[j];
+                dst[2 + lane + 96] = acc3[j];
+            }
         }
-        dst[2 + lane]      = acc0;
-        dst[2 + lane + 32] = acc1;
-        dst[2 + lane + 64] = acc2;
-        dst[2 + lane + 96] = acc3;
     }
 }
 
 __global__ void muse_flash_decode_reduce_gated_q8_kernel(
-    const float*     __restrict__ part,   // [SPLIT_K, B, n_q, 130]
+    const float*     __restrict__ part,   // [n_splits, B, n_q, 130]
     const float*     __restrict__ gate,   // [B, n_q, 128]
     muse_block_q8_1* __restrict__ out_q8, // [B, n_q * 4]
-    int n_q, int B
+    int n_q, int B, int n_splits
 ) {
     int h    = blockIdx.x;
     int b    = blockIdx.y;
@@ -1686,8 +1727,7 @@ __global__ void muse_flash_decode_reduce_gated_q8_kernel(
     float l_sum = 0.0f;
     float acc   = 0.0f;
 
-    #pragma unroll
-    for (int sk = 0; sk < MUSE_FLASH_SPLIT_K; sk++) {
+    for (int sk = 0; sk < n_splits; sk++) {
         const float* ps = part + (((size_t)sk * B + b) * n_q + h) * 130;
         float ls = ps[1];
         if (ls <= 0.0f) continue;
@@ -1855,8 +1895,10 @@ struct MuseEngine {
     int*    h_arg_idx[3];           // [16]
     float*  h_arg_val[3];           // [16]
 
-    // Captured target-layer hiddens [5, 16, 6656] on host for DFlash-2
+    // Captured target-layer hiddens: on-device GPU 0 buffer for B<=16 decode (0 PCIe!) + host buffer for B>16 prefill
     float*  h_target_hiddens;
+    float*  d_target_hiddens_16;
+    bool    last_capture_on_gpu0;
 
     // mmap'd GGUF file (token_embd stays in host RAM!)
     void*   mmap_base;
@@ -1868,11 +1910,11 @@ struct MuseEngine {
     int     cur_pos;
 };
 
-// ---- Async NCCL 3-GPU AllReduce (BF16 for B>16 prefill = 2x PCIe speed, FP32 for B<=16 decode) ----
+// ---- Async NCCL 3-GPU AllReduce (BF16 for B>=2 decode+prefill = 2x PCIe/QPI speed!) ----
 static inline void muse_allreduce_fp32(MuseEngine* eng, int B) {
     int n = B * MUSE_N_EMBD;
     if (eng->nccl.enabled) {
-        if (B > 16) {
+        if (B >= 2) {
             for (int g = 0; g < 3; g++) {
                 cudaSetDevice(g);
                 uint16_t* bf_buf = reinterpret_cast<uint16_t*>(eng->gpus[g].d_lm_f16_tile);
@@ -1969,15 +2011,16 @@ static inline void launch_q5_k(
 
 static inline void launch_q6_k_lm(
     const muse_block_q6_k* W, const muse_block_q8_1* X, float* Y,
-    int M, int K, int B, cudaStream_t st
+    int M, int K, int B, cudaStream_t st,
+    float lscale = MUSE_LOGIT_SCALE, float scap = MUSE_SOFTCAP
 ) {
     const int warps_per_blk = 8; // 8 warps/block = 8x X reuse in SMEM!
     dim3 grid((M + warps_per_blk - 1) / warps_per_blk);
     dim3 block(warps_per_blk * 32);
-    if (B == 1)      muse_lm_head_q6_k_kernel<1><<<grid, block, 0, st>>>(W, X, Y, M, K, 1, MUSE_LOGIT_SCALE, MUSE_SOFTCAP);
-    else if (B <= 4) muse_lm_head_q6_k_kernel<4><<<grid, block, 0, st>>>(W, X, Y, M, K, B, MUSE_LOGIT_SCALE, MUSE_SOFTCAP);
-    else if (B <= 8) muse_lm_head_q6_k_kernel<8><<<grid, block, 0, st>>>(W, X, Y, M, K, B, MUSE_LOGIT_SCALE, MUSE_SOFTCAP);
-    else             muse_lm_head_q6_k_kernel<16><<<grid, block, 0, st>>>(W, X, Y, M, K, B, MUSE_LOGIT_SCALE, MUSE_SOFTCAP);
+    if (B == 1)      muse_lm_head_q6_k_kernel<1><<<grid, block, 0, st>>>(W, X, Y, M, K, 1, lscale, scap);
+    else if (B <= 4) muse_lm_head_q6_k_kernel<4><<<grid, block, 0, st>>>(W, X, Y, M, K, B, lscale, scap);
+    else if (B <= 8) muse_lm_head_q6_k_kernel<8><<<grid, block, 0, st>>>(W, X, Y, M, K, B, lscale, scap);
+    else             muse_lm_head_q6_k_kernel<16><<<grid, block, 0, st>>>(W, X, Y, M, K, B, lscale, scap);
 }
 
 // ============================================================================
@@ -2077,6 +2120,8 @@ extern "C" MuseEngine* muse_tp3_init(const char* gguf_path, int max_ctx) {
     CUDA_CHECK(cudaHostAlloc(&eng->h_reduced, MUSE_PREFILL_BATCH * MUSE_N_EMBD * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped));
     CUDA_CHECK(cudaHostAlloc(&eng->h_embd_in, MUSE_PREFILL_BATCH * MUSE_N_EMBD * sizeof(float), cudaHostAllocPortable));
     eng->h_target_hiddens = (float*)malloc(5ULL * MUSE_PREFILL_BATCH * MUSE_N_EMBD * sizeof(float));
+    CUDA_CHECK(cudaSetDevice(0));
+    CUDA_CHECK(cudaMalloc(&eng->d_target_hiddens_16, 5ULL * MUSE_MAX_BATCH * MUSE_N_EMBD * sizeof(float)));
 
     // Upload sharded weights + KV cache to each of the 3 GPUs
     for (int g = 0; g < 3; g++) {
@@ -2235,15 +2280,23 @@ extern "C" void muse_tp3_forward_ex(MuseEngine* eng, const int* tokens, int B, i
     }
 
     // 2. 52 Transformer Layers (TP=3)
+    if (capture_dflash) {
+        eng->last_capture_on_gpu0 = (B <= MUSE_MAX_BATCH);
+    }
     const float alpha_1 = 1.0f, beta_0 = 0.0f;
     for (int il = 0; il < MUSE_N_LAYERS; il++) {
-        // Optional DFlash-2 target layer capture (skipped for prefill chunks outside last 2048 tokens!)
+        // Optional DFlash-2 target layer capture (on-device GPU 0 for B<=16 decode = 0 PCIe!)
         if (capture_dflash) {
             for (int t = 0; t < 5; t++) {
                 if (il == MUSE_TARGET_LAYERS[t]) {
                     cudaSetDevice(0);
-                    cudaMemcpyAsync(eng->h_target_hiddens + (size_t)t * MUSE_PREFILL_BATCH * MUSE_N_EMBD,
-                                    eng->gpus[0].d_hidden, hid_bytes, cudaMemcpyDeviceToHost, eng->gpus[0].stream);
+                    if (B <= MUSE_MAX_BATCH) {
+                        cudaMemcpyAsync(eng->d_target_hiddens_16 + (size_t)t * MUSE_MAX_BATCH * MUSE_N_EMBD,
+                                        eng->gpus[0].d_hidden, hid_bytes, cudaMemcpyDeviceToDevice, eng->gpus[0].stream);
+                    } else {
+                        cudaMemcpyAsync(eng->h_target_hiddens + (size_t)t * MUSE_PREFILL_BATCH * MUSE_N_EMBD,
+                                        eng->gpus[0].d_hidden, hid_bytes, cudaMemcpyDeviceToHost, eng->gpus[0].stream);
+                    }
                 }
             }
         }
@@ -2280,13 +2333,15 @@ extern "C" void muse_tp3_forward_ex(MuseEngine* eng, const int* tokens, int B, i
                 L.k_cache, L.v_cache, q_heads, pos0, L.max_slots, L.is_swa, MUSE_RMS_EPS, MUSE_ROPE_BASE
             );
 
-            if (!turbo && !L.is_swa && pos0 >= 1024) {
-                muse_flash_decode_splitk_kernel<<<dim3(q_heads, (B + 7) / 8, MUSE_FLASH_SPLIT_K), 256, 0, st>>>(
+            if (!turbo && pos0 >= 256) {
+                int n_kv_grps = (g == 1) ? 2 : 1;
+                int n_splits  = L.is_swa ? 8 : 32;
+                muse_gqa_flash_decode_splitk_kernel<<<dim3(n_kv_grps, (B + 3) / 4, n_splits), 384, 0, st>>>(
                     gpu.d_q, L.k_cache, L.v_cache, gpu.d_ffn_up,
-                    q_heads, MUSE_Q_OFFSET[g], pos0, B
+                    q_heads, MUSE_Q_OFFSET[g], pos0, L.max_slots, L.is_swa, B
                 );
                 muse_flash_decode_reduce_gated_q8_kernel<<<dim3(q_heads, B), 128, 0, st>>>(
-                    gpu.d_ffn_up, gpu.d_gate, gpu.d_attn_q8, q_heads, B
+                    gpu.d_ffn_up, gpu.d_gate, gpu.d_attn_q8, q_heads, B, n_splits
                 );
             } else {
                 muse_sdpa_gated_q8_kernel<<<dim3(q_heads, (B + 7) / 8), 256, 0, st>>>(
@@ -2372,14 +2427,14 @@ extern "C" void muse_tp3_forward_ex(MuseEngine* eng, const int* tokens, int B, i
     if (!compute_logits || !out_tokens) return;
 
     // 3. Parallel Vocab-Sharded Q6_K LM Head + Argmax
-    // B=1: direct Q6_K __dp4a (1.28 ms); B>1: chunked FP16 dequant + cuBLAS Tensor Core HGEMM (~1.8 ms!)
+    // B <= 16 (!turbo): direct SMEM-cached Q6_K __dp4a + fused logit_scale/softcap (5.9x less GDDR6 traffic than FP16 dequant!)
     for (int g = 0; g < 3; g++) {
         cudaSetDevice(g);
         MuseGPU& gpu = eng->gpus[g];
         cudaStream_t st = gpu.stream;
         int V = MUSE_VOCAB_N[g];
-        if (B == 1) {
-            launch_q6_k_lm(gpu.output_w, gpu.d_x_q8, gpu.d_logits, V, MUSE_N_EMBD, 1, st);
+        if (!turbo) {
+            launch_q6_k_lm(gpu.output_w, gpu.d_x_q8, gpu.d_logits, V, MUSE_N_EMBD, B, st);
         } else {
             int nb_k = MUSE_N_EMBD / 256;
             const int CHUNK = 8192;
@@ -2529,10 +2584,14 @@ static constexpr int MUSE_NUM_TOTAL_SNAPS = 8;
 struct MuseKvSnapshot {
     std::vector<int> tokens;
     uint64_t stamp = 0;
-    std::vector<uint16_t> main_k[MUSE_N_LAYERS];
-    std::vector<uint16_t> main_v[MUSE_N_LAYERS];
-    std::vector<uint16_t> df_k[DF_N_LAYERS];
-    std::vector<uint16_t> df_v[DF_N_LAYERS];
+    uint16_t* pinned_slab = nullptr;
+    size_t slab_cap_halfs = 0;
+    size_t main_k_off[MUSE_N_LAYERS] = {};
+    size_t main_v_off[MUSE_N_LAYERS] = {};
+    size_t main_halfs[MUSE_N_LAYERS] = {};
+    size_t df_k_off[DF_N_LAYERS] = {};
+    size_t df_v_off[DF_N_LAYERS] = {};
+    size_t df_halfs = 0;
 };
 
 struct MuseHandle {
@@ -2580,29 +2639,52 @@ static void muse_save_kv_snapshot(MuseHandle* h, const int* toks, int len, bool 
     DFlashEngine* df = h->df;
     size_t swa_slots = (len >= MUSE_SWA_WINDOW) ? (size_t)MUSE_SWA_WINDOW : (size_t)len;
 
-    // Parallel D2H across all 3 GPUs (since KV cache is replicated across GPUs 0, 1, 2!)
+    // Compute exact contiguous slab layout in pinned host RAM
+    size_t cur_off = 0;
+    for (int il = 0; il < MUSE_N_LAYERS; il++) {
+        MuseLayerGPU& L = eng->gpus[0].layers[il];
+        size_t slots = L.is_swa ? swa_slots : (size_t)len;
+        size_t nh = slots * MUSE_N_HEAD_KV * MUSE_HEAD_DIM;
+        sn.main_halfs[il] = nh;
+        sn.main_k_off[il] = cur_off; cur_off += nh;
+        sn.main_v_off[il] = cur_off; cur_off += nh;
+    }
+    if (df) {
+        size_t df_slots = (len >= DF_SWA_WINDOW) ? (size_t)DF_SWA_WINDOW : (size_t)len;
+        size_t df_nh = df_slots * DF_N_HEAD_KV * MUSE_HEAD_DIM;
+        sn.df_halfs = df_nh;
+        for (int il = 0; il < DF_N_LAYERS; il++) {
+            sn.df_k_off[il] = cur_off; cur_off += df_nh;
+            sn.df_v_off[il] = cur_off; cur_off += df_nh;
+        }
+    } else {
+        sn.df_halfs = 0;
+    }
+
+    if (cur_off > sn.slab_cap_halfs) {
+        if (sn.pinned_slab) CUDA_CHECK(cudaFreeHost(sn.pinned_slab));
+        size_t new_cap = std::max(cur_off + (cur_off >> 2), (size_t)(160ULL * 1024 * 1024));
+        CUDA_CHECK(cudaHostAlloc(&sn.pinned_slab, new_cap * sizeof(uint16_t), cudaHostAllocPortable));
+        sn.slab_cap_halfs = new_cap;
+    }
+
+    // True concurrent PCIe DMA D2H across all 3 GPUs into pinned host slab!
     for (int il = 0; il < MUSE_N_LAYERS; il++) {
         int g = il % 3;
         cudaSetDevice(g);
         MuseLayerGPU& L = eng->gpus[g].layers[il];
-        size_t slots = L.is_swa ? swa_slots : (size_t)len;
-        size_t n_halfs = slots * MUSE_N_HEAD_KV * MUSE_HEAD_DIM;
-        sn.main_k[il].resize(n_halfs);
-        sn.main_v[il].resize(n_halfs);
-        cudaMemcpyAsync(sn.main_k[il].data(), L.k_cache, n_halfs * sizeof(uint16_t), cudaMemcpyDeviceToHost, eng->gpus[g].stream);
-        cudaMemcpyAsync(sn.main_v[il].data(), L.v_cache, n_halfs * sizeof(uint16_t), cudaMemcpyDeviceToHost, eng->gpus[g].stream);
+        size_t bytes = sn.main_halfs[il] * sizeof(uint16_t);
+        cudaMemcpyAsync(sn.pinned_slab + sn.main_k_off[il], L.k_cache, bytes, cudaMemcpyDeviceToHost, eng->gpus[g].stream);
+        cudaMemcpyAsync(sn.pinned_slab + sn.main_v_off[il], L.v_cache, bytes, cudaMemcpyDeviceToHost, eng->gpus[g].stream);
     }
-    if (df) {
-        size_t df_slots = (len >= DF_SWA_WINDOW) ? (size_t)DF_SWA_WINDOW : (size_t)len;
-        size_t df_halfs = df_slots * DF_N_HEAD_KV * MUSE_HEAD_DIM;
+    if (df && sn.df_halfs > 0) {
+        size_t bytes = sn.df_halfs * sizeof(uint16_t);
         for (int il = 0; il < DF_N_LAYERS; il++) {
             int g = il % 3;
             cudaSetDevice(g);
             DFlashLayerGPU& DL = df->gpus[g].layers[il];
-            sn.df_k[il].resize(df_halfs);
-            sn.df_v[il].resize(df_halfs);
-            cudaMemcpyAsync(sn.df_k[il].data(), DL.k_cache, df_halfs * sizeof(uint16_t), cudaMemcpyDeviceToHost, eng->gpus[g].stream);
-            cudaMemcpyAsync(sn.df_v[il].data(), DL.v_cache, df_halfs * sizeof(uint16_t), cudaMemcpyDeviceToHost, eng->gpus[g].stream);
+            cudaMemcpyAsync(sn.pinned_slab + sn.df_k_off[il], DL.k_cache, bytes, cudaMemcpyDeviceToHost, eng->gpus[g].stream);
+            cudaMemcpyAsync(sn.pinned_slab + sn.df_v_off[il], DL.v_cache, bytes, cudaMemcpyDeviceToHost, eng->gpus[g].stream);
         }
     }
     for (int g = 0; g < 3; g++) {
@@ -2618,21 +2700,22 @@ static void muse_restore_kv_snapshot(MuseHandle* h, int slot, int restore_len) {
     DFlashEngine* df = h->df;
     auto t0 = std::chrono::high_resolution_clock::now();
 
+    // Queue true non-blocking pinned-memory H2D DMA across all 3 GPUs concurrently!
     for (int g = 0; g < 3; g++) {
         cudaSetDevice(g);
         cudaStream_t st = eng->gpus[g].stream;
         for (int il = 0; il < MUSE_N_LAYERS; il++) {
             MuseLayerGPU& L = eng->gpus[g].layers[il];
-            size_t bytes = sn.main_k[il].size() * sizeof(uint16_t);
-            cudaMemcpyAsync(L.k_cache, sn.main_k[il].data(), bytes, cudaMemcpyHostToDevice, st);
-            cudaMemcpyAsync(L.v_cache, sn.main_v[il].data(), bytes, cudaMemcpyHostToDevice, st);
+            size_t bytes = sn.main_halfs[il] * sizeof(uint16_t);
+            cudaMemcpyAsync(L.k_cache, sn.pinned_slab + sn.main_k_off[il], bytes, cudaMemcpyHostToDevice, st);
+            cudaMemcpyAsync(L.v_cache, sn.pinned_slab + sn.main_v_off[il], bytes, cudaMemcpyHostToDevice, st);
         }
-        if (df) {
+        if (df && sn.df_halfs > 0) {
+            size_t bytes = sn.df_halfs * sizeof(uint16_t);
             for (int il = 0; il < DF_N_LAYERS; il++) {
                 DFlashLayerGPU& DL = df->gpus[g].layers[il];
-                size_t bytes = sn.df_k[il].size() * sizeof(uint16_t);
-                cudaMemcpyAsync(DL.k_cache, sn.df_k[il].data(), bytes, cudaMemcpyHostToDevice, st);
-                cudaMemcpyAsync(DL.v_cache, sn.df_v[il].data(), bytes, cudaMemcpyHostToDevice, st);
+                cudaMemcpyAsync(DL.k_cache, sn.pinned_slab + sn.df_k_off[il], bytes, cudaMemcpyHostToDevice, st);
+                cudaMemcpyAsync(DL.v_cache, sn.pinned_slab + sn.df_v_off[il], bytes, cudaMemcpyHostToDevice, st);
             }
         }
     }

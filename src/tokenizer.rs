@@ -10,6 +10,8 @@ pub struct MuseTokenizer {
     bpe_ranks: HashMap<(u32, u32), (u32, u32)>,
     byte_to_tok: [u32; 256],
     char_to_byte: HashMap<char, u8>,
+    pub chat_template: Option<String>,
+    pub bos_token: String,
     pub _eos_id: u32,
     pub _pad_id: u32,
 }
@@ -46,6 +48,8 @@ impl MuseTokenizer {
         let kvc = r_u64(&mut r)?;
         let mut id_to_token = Vec::new();
         let mut merges_raw: Vec<String> = Vec::new();
+        let mut chat_template: Option<String> = None;
+        let mut bos_id: Option<u32> = None;
         let mut eos_id = 200001u32;
         let mut pad_id = 200018u32;
 
@@ -64,6 +68,10 @@ impl MuseTokenizer {
                 let cnt = r_u64(&mut r)? as usize;
                 merges_raw.reserve(cnt);
                 for _ in 0..cnt { merges_raw.push(r_str(&mut r)?); }
+            } else if k == "tokenizer.chat_template" && vt == 8 {
+                chat_template = Some(r_str(&mut r)?);
+            } else if k == "tokenizer.ggml.bos_token_id" && vt == 4 {
+                bos_id = Some(r_u32(&mut r)?);
             } else if k == "tokenizer.ggml.eos_token_id" && vt == 4 {
                 eos_id = r_u32(&mut r)?;
             } else if k == "tokenizer.ggml.padding_token_id" && vt == 4 {
@@ -95,10 +103,15 @@ impl MuseTokenizer {
                 }
             }
         }
+        let bos_token = bos_id
+            .and_then(|i| id_to_token.get(i as usize))
+            .cloned()
+            .unwrap_or_else(|| "<|begin_of_text|>".to_string());
         println!(
-            "[MuseTokenizer] loaded {} vocab tokens, {} BPE merges",
+            "[MuseTokenizer] loaded {} vocab tokens, {} BPE merges, chat_template={} bytes",
             id_to_token.len(),
-            bpe_ranks.len()
+            bpe_ranks.len(),
+            chat_template.as_ref().map_or(0, |s| s.len())
         );
 
         let table = Self::byte_to_unicode_table();
@@ -119,6 +132,8 @@ impl MuseTokenizer {
             bpe_ranks,
             byte_to_tok,
             char_to_byte,
+            chat_template,
+            bos_token,
             _eos_id: eos_id,
             _pad_id: pad_id,
         })

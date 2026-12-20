@@ -3,9 +3,9 @@
 **Zero-dependency Rust + CUDA (`sm_86`) inference engine for `Muse-Glimmer-1.5-30B` (`TP=3` + `DFlash-2` block-diffusion) and `Qwen4-35B-A3B` (`PP=3` + `blk.40` MTP) on 3× 8 GB RTX 3060 Ti GPUs without NVLink.**
 
 - **True 3-GPU Tensor Parallelism (`TP=3` + async `NCCL`)** for 30B dense `Muse-Glimmer-1.5-30B-Uncensored-IQ4_XS` (`1,344 GB/s` aggregate GDDR6 bandwidth, zero-conflict `__byte_perm` register LUT, fused `SwiGLU` `mma.sync.aligned.m16n8k32`)
-- **Native 5-Layer `Q8_0` `DFlash-2` Block-Diffusion Speculative Drafter** (`B_draft = 16`, 1-pass Top-16 selector lattice + `16K` N-Gram fast-path, **`80.1–155.8 tok/s`** on code generation)
-- **8-Slot Host-RAM KV Prefix Snapshot Pool (`311–400 ms` 12.7K–20.5K restore)** + **16-Way Split-K FlashDecoding** + **`B=512` cuBLAS Tensor Core Turbo Prefill** — cuts 20K `opencode`/`omp` turns to **`1.31–2.14s`**
-- **True 439,802-merge Llama-4 BPE Tokenizer** + native `<atem:function_calls>` / `<tool_call>` parser + live `delta.reasoning_content` & `delta.tool_calls` SSE streaming
+- **Native 5-Layer `Q8_0` `DFlash-2` Block-Diffusion Speculative Drafter** (`B_draft = 16`, on-device GPU0 hidden capture + `BF16` `ncclBroadcast`, direct SMEM `Q6_K` `__dp4a` LM head, 1-pass Top-16 selector lattice + `16K` N-Gram fast-path, **`94.6–155.8 tok/s`** on code generation)
+- **8-Slot Pinned Host-RAM KV Prefix Snapshot Pool (`42.7 ms` 10K concurrent DMA restore)** + **GQA-Fused Multi-Token Split-K FlashDecoding (6× fewer KV reads)** + **`B=512` cuBLAS Tensor Core Turbo Prefill** — cuts 10K–20K `opencode`/`omp` warm turns to **`1.33–2.03s`**
+- **Native Rust `minijinja` GGUF `tokenizer.chat_template` Engine + True 439,802-merge Llama-4 BPE Tokenizer** + `<atem:function_calls>` / `<tool_call>` parser + CUDA `[MUSE-SELF-GUARD]` + live `delta.reasoning_content` & `delta.tool_calls` SSE streaming
 - **`262K` Dynamic Paged `Q4_0`/`Q8_0` KV + Zero-Copy Pinned Host RAM Spill** for `Qwen4-35B-A3B` (`PP=3` + `blk.40` MTP)
 - **Verified at scale**: **`199/200 (99.5%) PASS`** across **`1,653,525` tokens** ([`tests/test_muse_prod_200.py`](./tests/test_muse_prod_200.py)), machine-checked invariants in Bend 2.0.37 ([`test.bend`](./test.bend)), and 22-suite harness ([`TEST_SUITE.md`](./TEST_SUITE.md))
 
@@ -17,11 +17,11 @@
 
 | Workload / Gate | Measured Result | Details |
 | :--- | :--- | :--- |
-| **`/v1/completions` Code & Math** | **`103.6–155.8 tok/s`** | `DFlash-2` (`B=16`) + `16K` N-Gram (`mean_len` up to `6.92`), VRAM `7.50 / 7.24 / 7.24 GiB` |
-| **Live 5-Language Coding SSE (`T183`)** | **`80.1 eff tok/s`** | 16-way Split-K FlashDecoding (`384` blocks across all 38 SMs) |
-| **12.7K–20.5K Host-RAM KV Snapshot Restore** | **`311–400 ms`** | 8-slot pool (2 immortal system-prompt slots + 6 LRU turn slots in 128 GB host RAM) |
-| **20K Warm `opencode` / `omp` Turn (`T101`/`T108`)** | **`1.31–1.34 s`** | Down from `57.9–89.9s` (**43–68× faster**), immune to background summary jobs |
-| **20.5K Live Agentic Tool Call (`T112–T115`)** | **`2.14–2.63 s`** | Native `<atem:function_calls>` → OpenAI `tool_calls` + `delta.reasoning_content` SSE |
+| **`/v1/completions` Code & Math** | **`103.6–155.8 tok/s`** | `DFlash-2` (`B=16`) + `16K` N-Gram (`106.87 tok/s` on 192-tok Rust ring buffer), VRAM `7.51 / 7.24 / 7.24 GiB` |
+| **Live 5-Language Coding SSE (`T183`)** | **`94.64 tok/s`** | GQA-fused Multi-Token Split-K FlashDecoding (`656 ms` TTFT, `3.97s` for `320` tokens) |
+| **10K Pinned Host-RAM KV Snapshot Restore** | **`42.7–43.3 ms`** | True concurrent 3-GPU pinned DMA (`cudaHostAllocPortable`, **6.7× faster** than `286–311 ms` pageable) |
+| **10K–20K Warm `opencode` / `omp` Turn** | **`0.83–1.33 s`** | Down from `57.9–89.9s` (**68–108× faster**), immune to background summary jobs |
+| **10K–20.5K Live Agentic Tool Call** | **`1.62–2.14 s`** | `1.12s` post-tool reply (`minijinja` GGUF `<atem:function_calls>` → OpenAI `tool_calls` + `reasoning_content`) |
 | **200-Test / `1.65M`-Token Endurance Suite** | **`199 / 200 PASS (99.5%)`** | `1,653,525` total tokens (`60/60` 20K endurance turns + `5/5` 20K needles, `0` VRAM drift) |
 
 ### v1: `Qwen4-35B-A3B` (35B MoE, `PP=3` + `blk.40` MTP, `ctx=262144`)

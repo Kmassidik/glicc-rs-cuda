@@ -669,42 +669,83 @@ static DFlashEngine* dflash2_tp3_init(MuseEngine* main_eng, const char* dflash_g
     return df;
 }
 
-// Inject n_new accepted tokens' target-layer hiddens (stored in main_eng->h_target_hiddens) into DFlash-2 KV cache!
+__global__ void df_pack_target_hiddens_kernel(
+    const float* __restrict__ src, // [5, 16, 6656] on GPU 0
+    float*       __restrict__ dst, // [n_new, 5 * 6656] on GPU 0
+    int n_new, int batch_off
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int b   = blockIdx.y;
+    if (b >= n_new || idx >= 5 * MUSE_N_EMBD) return;
+    int t = idx / MUSE_N_EMBD;
+    int d = idx - t * MUSE_N_EMBD;
+    dst[(size_t)b * (5 * MUSE_N_EMBD) + idx] =
+        src[((size_t)t * MUSE_MAX_BATCH + (batch_off + b)) * MUSE_N_EMBD + d];
+}
+
+// Inject n_new accepted tokens' target-layer hiddens into DFlash-2 KV cache (zero PCIe & zero CPU sync on decode!)
 static void dflash2_tp3_inject(DFlashEngine* df, int n_new, int pos0, int batch_off = 0) {
     MuseEngine* eng = df->main_eng;
-    // Ensure GPU 0 finished copying all 5 target-layer hiddens to h_target_hiddens!
-    cudaSetDevice(0);
-    cudaStreamSynchronize(eng->gpus[0].stream);
-    // Pack [n_new, 5 * 6656] from h_target_hiddens [5, MUSE_PREFILL_BATCH, 6656]
-    for (int b = 0; b < n_new; b++) {
-        for (int t = 0; t < 5; t++) {
-            memcpy(df->h_fc_in + ((size_t)b * 5 + t) * MUSE_N_EMBD,
-                   eng->h_target_hiddens + ((size_t)t * MUSE_PREFILL_BATCH + (batch_off + b)) * MUSE_N_EMBD,
-                   MUSE_N_EMBD * sizeof(float));
-        }
-    }
-    // Run fc.weight + enc.output_norm on GPU 0
     cudaSetDevice(0);
     cudaStream_t st0 = eng->gpus[0].stream;
     DFlashGPU& dg0 = df->gpus[0];
-    cudaMemcpyAsync(dg0.d_fc_in, df->h_fc_in, (size_t)n_new * 5 * MUSE_N_EMBD * sizeof(float), cudaMemcpyHostToDevice, st0);
+
+    if (eng->last_capture_on_gpu0 && (batch_off + n_new) <= MUSE_MAX_BATCH) {
+        df_pack_target_hiddens_kernel<<<dim3((5 * MUSE_N_EMBD + 255) / 256, n_new), 256, 0, st0>>>(
+            eng->d_target_hiddens_16, dg0.d_fc_in, n_new, batch_off
+        );
+    } else {
+        cudaStreamSynchronize(st0);
+        for (int b = 0; b < n_new; b++) {
+            for (int t = 0; t < 5; t++) {
+                memcpy(df->h_fc_in + ((size_t)b * 5 + t) * MUSE_N_EMBD,
+                       eng->h_target_hiddens + ((size_t)t * MUSE_PREFILL_BATCH + (batch_off + b)) * MUSE_N_EMBD,
+                       MUSE_N_EMBD * sizeof(float));
+            }
+        }
+        cudaMemcpyAsync(dg0.d_fc_in, df->h_fc_in, (size_t)n_new * 5 * MUSE_N_EMBD * sizeof(float), cudaMemcpyHostToDevice, st0);
+    }
+
     int nb_fc = (5 * MUSE_N_EMBD) >> 5;
     muse_quantize_q8_1_kernel<<<dim3((nb_fc + 3) / 4, n_new), dim3(32, 4), 0, st0>>>(dg0.d_fc_in, dg0.d_fc_q8, 5 * MUSE_N_EMBD);
     df_launch_q8(dg0.fc_w, dg0.d_fc_q8, dg0.d_df_tmp, MUSE_N_EMBD, 5 * MUSE_N_EMBD, n_new, st0);
     muse_rmsnorm_q8_kernel<<<n_new, 256, 0, st0>>>(dg0.d_df_tmp, dg0.enc_out_norm, dg0.d_df_hid, nullptr, eng->gpus[0].d_x_q8, MUSE_N_EMBD, MUSE_RMS_EPS);
-    cudaMemcpyAsync(df->h_inp_g, dg0.d_df_hid, (size_t)n_new * MUSE_N_EMBD * sizeof(float), cudaMemcpyDeviceToHost, st0);
-    cudaStreamSynchronize(st0);
 
-    // Broadcast inp_g to GPUs 1 & 2 and inject K/V into all 5 layers on all 3 GPUs
+    int n_elem = n_new * MUSE_N_EMBD;
+    int nb = MUSE_N_EMBD >> 5;
+    if (eng->nccl.enabled && eng->nccl.broadcast != nullptr) {
+        uint16_t* bf0 = reinterpret_cast<uint16_t*>(eng->gpus[0].d_lm_f16_tile);
+        muse_fp32_to_bf16_kernel<<<(n_elem + 255) / 256, 256, 0, st0>>>(dg0.d_df_hid, bf0, n_elem);
+        eng->nccl.group_start();
+        for (int g = 0; g < 3; g++) {
+            cudaSetDevice(g);
+            uint16_t* bfg = reinterpret_cast<uint16_t*>(eng->gpus[g].d_lm_f16_tile);
+            eng->nccl.broadcast(bfg, bfg, (size_t)n_elem, NCCL_BFLOAT16, 0, eng->nccl.comms[g], eng->gpus[g].stream);
+        }
+        eng->nccl.group_end();
+        for (int g = 1; g < 3; g++) {
+            cudaSetDevice(g);
+            cudaStream_t st = eng->gpus[g].stream;
+            uint16_t* bfg = reinterpret_cast<uint16_t*>(eng->gpus[g].d_lm_f16_tile);
+            muse_bf16_to_fp32_kernel<<<(n_elem + 255) / 256, 256, 0, st>>>(bfg, df->gpus[g].d_df_hid, n_elem);
+            muse_quantize_q8_1_kernel<<<dim3((nb + 3) / 4, n_new), dim3(32, 4), 0, st>>>(df->gpus[g].d_df_hid, eng->gpus[g].d_x_q8, MUSE_N_EMBD);
+        }
+    } else {
+        cudaMemcpyAsync(df->h_inp_g, dg0.d_df_hid, (size_t)n_elem * sizeof(float), cudaMemcpyDeviceToHost, st0);
+        cudaStreamSynchronize(st0);
+        for (int g = 1; g < 3; g++) {
+            cudaSetDevice(g);
+            cudaStream_t st = eng->gpus[g].stream;
+            cudaMemcpyAsync(df->gpus[g].d_df_hid, df->h_inp_g, (size_t)n_elem * sizeof(float), cudaMemcpyHostToDevice, st);
+            muse_quantize_q8_1_kernel<<<dim3((nb + 3) / 4, n_new), dim3(32, 4), 0, st>>>(df->gpus[g].d_df_hid, eng->gpus[g].d_x_q8, MUSE_N_EMBD);
+        }
+    }
+
+    // Inject K/V into all 5 layers across all 3 GPUs concurrently
     for (int g = 0; g < 3; g++) {
         cudaSetDevice(g);
         cudaStream_t st = eng->gpus[g].stream;
         DFlashGPU& dg = df->gpus[g];
-        if (g > 0) {
-            cudaMemcpyAsync(dg.d_df_hid, df->h_inp_g, (size_t)n_new * MUSE_N_EMBD * sizeof(float), cudaMemcpyHostToDevice, st);
-            int nb = MUSE_N_EMBD >> 5;
-            muse_quantize_q8_1_kernel<<<dim3((nb + 3) / 4, n_new), dim3(32, 4), 0, st>>>(dg.d_df_hid, eng->gpus[g].d_x_q8, MUSE_N_EMBD);
-        }
         for (int il = 0; il < DF_N_LAYERS; il++) {
             DFlashLayerGPU& L = dg.layers[il];
             df_launch_q8(L.attn_k, eng->gpus[g].d_x_q8, dg.d_df_k, DF_KV_DIM, MUSE_N_EMBD, n_new, st);
@@ -816,31 +857,20 @@ static void dflash2_tp3_draft(DFlashEngine* df, int anchor_tok, int B_draft, int
         }
     }
 
-    // Final output_norm + shared Q6_K LM Head via cuBLAS FP16 Tensor Cores + DFlash-2 Top-16 Selector Lattice!
-    const float alpha_1 = 1.0f, beta_0 = 0.0f;
+    // Final output_norm + shared Q6_K LM Head via direct SMEM __dp4a (5.9x less GDDR6 traffic!) + Top-16 Selector Lattice!
     for (int g = 0; g < 3; g++) {
         cudaSetDevice(g);
         MuseGPU& mg = eng->gpus[g];
         DFlashGPU& dg = df->gpus[g];
         cudaStream_t st = mg.stream;
         int V = MUSE_VOCAB_N[g];
-        muse_rmsnorm_q8_kernel<<<B_draft, 256, 0, st>>>(dg.d_df_hid, dg.output_norm, nullptr, mg.d_x_f16, (g == 0 ? mg.d_x_q8 : nullptr), MUSE_N_EMBD, MUSE_RMS_EPS);
+        muse_rmsnorm_q8_kernel<<<B_draft, 256, 0, st>>>(dg.d_df_hid, dg.output_norm, nullptr, nullptr, mg.d_x_q8, MUSE_N_EMBD, MUSE_RMS_EPS);
         if (g == 0) {
             df_launch_q8(dg.sel_hid_w, mg.d_x_q8, dg.d_sel_gate, DF_SEL_RANK, MUSE_N_EMBD, B_draft, st);
             cudaMemcpyAsync(df->h_sel_gate, dg.d_sel_gate, (size_t)B_draft * DF_SEL_RANK * sizeof(float), cudaMemcpyDeviceToHost, st);
         }
-        int nb_k = MUSE_N_EMBD / 256;
-        const int CHUNK = 8192;
-        for (int row0 = 0; row0 < V; row0 += CHUNK) {
-            int m = std::min(CHUNK, V - row0);
-            muse_dequant_q6_k_fp16_kernel<<<m, 256, 0, st>>>(mg.output_w + (size_t)row0 * nb_k, mg.d_lm_f16_tile, m, MUSE_N_EMBD);
-            cublasGemmEx(mg.cublas, CUBLAS_OP_T, CUBLAS_OP_N, m, B_draft, MUSE_N_EMBD,
-                         &alpha_1, mg.d_lm_f16_tile, CUDA_R_16F, MUSE_N_EMBD,
-                         mg.d_x_f16, CUDA_R_16F, MUSE_N_EMBD,
-                         &beta_0, mg.d_logits + row0, CUDA_R_32F, V,
-                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-        }
-        // Raw logits feed directly into DFlash-2 Top-16 Selector Lattice (no logit_scale/softcap on DFlash!)
+        // Raw logits feed directly into DFlash-2 Top-16 Selector Lattice (logit_scale=1.0, softcap=0.0!)
+        launch_q6_k_lm(mg.output_w, mg.d_x_q8, mg.d_logits, V, MUSE_N_EMBD, B_draft, st, 1.0f, 0.0f);
         df_top16_shard_kernel<<<B_draft, 256, 0, st>>>(mg.d_logits, V, dg.d_top16_idx, dg.d_top16_val);
         cudaMemcpyAsync(df->h_top16_idx[g], dg.d_top16_idx, B_draft * DF_SEL_TOPK * sizeof(int), cudaMemcpyDeviceToHost, st);
         cudaMemcpyAsync(df->h_top16_val[g], dg.d_top16_val, B_draft * DF_SEL_TOPK * sizeof(float), cudaMemcpyDeviceToHost, st);

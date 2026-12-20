@@ -117,6 +117,10 @@ fn main() {
     let eng_ptr = SendPtr(engine);
 
     let tok_for_count = std::sync::Arc::clone(&tok);
+    let jinja_tmpl = std::sync::Arc::new(server::GgufJinjaTemplate::new(
+        tok.chat_template.as_deref(),
+        &tok.bos_token,
+    ));
     let count_tokens = move |prompt: &str| -> usize {
         tok_for_count.encode_greedy(prompt).len()
     };
@@ -143,7 +147,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--serve") {
         let bind = std::env::var("GLICC_BIND").unwrap_or_else(|_| "0.0.0.0:8084".to_string());
-        server::serve_openai_live(&bind, count_tokens, run_stream);
+        server::serve_openai_live(&bind, jinja_tmpl, count_tokens, run_stream);
     } else {
         let mut noop = |_p: &str| -> bool { true };
         let prompt = "<|begin_of_text|><|start|>user<|message|>Write a Fibonacci function in Rust, Python, Go, TypeScript, and C++.<|eot|><|start|>assistant to=user<|message|>";

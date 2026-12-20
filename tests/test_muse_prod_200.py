@@ -319,7 +319,7 @@ def t006():
 def t007():
     st, txt, _ = http_req(f"{DIRECT_URL}/health")
     feats = set(json.loads(txt).get("features", []))
-    for f in ["tp3_3gpu", "nccl_allreduce", "dflash2_spec", "v1_completions"]:
+    for f in ["tp3_3gpu", "nccl_allreduce", "dflash2_spec", "minijinja_gguf_template", "v1_completions"]:
         assert f in feats, f"missing {f}"
     return f"features={len(feats)}"
 

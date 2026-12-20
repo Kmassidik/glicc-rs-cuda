@@ -413,6 +413,196 @@ fn extract_content_text(val: &Value) -> String {
     }
 }
 
+/// Compiled GGUF `tokenizer.chat_template` executed natively in Rust via `minijinja` + `pycompat`
+/// (matching `llama-server --jinja` fidelity with zero C++ template engine dependency).
+pub struct GgufJinjaTemplate {
+    env: Option<minijinja::Environment<'static>>,
+    bos_token: String,
+}
+
+impl GgufJinjaTemplate {
+    pub fn new(raw_template: Option<&str>, bos_token: &str) -> Self {
+        let env = raw_template.and_then(|raw| {
+            // Strip Hugging Face training-only `{% generation %}` / `{% endgeneration %}` markers
+            let cleaned = raw
+                .replace("{%- generation -%}", "")
+                .replace("{%- generation %}", "")
+                .replace("{% generation -%}", "")
+                .replace("{% generation %}", "")
+                .replace("{%- endgeneration -%}", "")
+                .replace("{%- endgeneration %}", "")
+                .replace("{% endgeneration -%}", "")
+                .replace("{% endgeneration %}", "");
+            let mut e = minijinja::Environment::new();
+            e.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+            e.add_function(
+                "raise_exception",
+                |msg: String| -> std::result::Result<String, minijinja::Error> {
+                    Err(minijinja::Error::new(
+                        minijinja::ErrorKind::InvalidOperation,
+                        msg,
+                    ))
+                },
+            );
+            match e.add_template_owned("chat".to_string(), cleaned) {
+                Ok(()) => {
+                    println!(
+                        "[MiniJinja] Compiled GGUF tokenizer.chat_template ({} bytes) OK",
+                        raw.len()
+                    );
+                    Some(e)
+                }
+                Err(err) => {
+                    eprintln!("[MiniJinja] Template compile fallback: {err}");
+                    None
+                }
+            }
+        });
+        Self {
+            env,
+            bos_token: bos_token.to_string(),
+        }
+    }
+
+    pub fn render(&self, req: &Value) -> String {
+        let Some(ref env) = self.env else {
+            return render_muse_chat_template(req);
+        };
+        let Some(raw_msgs) = req.get("messages").and_then(|v| v.as_array()) else {
+            return render_muse_chat_template(req);
+        };
+        if raw_msgs.is_empty() {
+            return render_muse_chat_template(req);
+        }
+
+        let tools_arr = req
+            .get("tools")
+            .and_then(|v| v.as_array())
+            .filter(|a| !a.is_empty());
+        let has_tools = tools_arr.is_some();
+
+        // 1. Pre-filter empty historical assistant turns + deserialize string tool_call arguments to JSON dicts
+        let mut clean_msgs: Vec<Value> = Vec::with_capacity(raw_msgs.len() + 1);
+        for msg in raw_msgs {
+            let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+            if role == "assistant" {
+                let has_tc = msg
+                    .get("tool_calls")
+                    .and_then(|v| v.as_array())
+                    .map_or(false, |a| !a.is_empty());
+                if !has_tc {
+                    let c = extract_content_text(msg.get("content").unwrap_or(&Value::Null));
+                    if c.trim().is_empty() {
+                        continue;
+                    }
+                }
+            }
+            let mut m_cloned = msg.clone();
+            if let Some(obj) = m_cloned.as_object_mut() {
+                if obj.get("content").map_or(true, |v| v.is_null()) {
+                    obj.insert("content".to_string(), Value::String(String::new()));
+                }
+                if let Some(Value::Array(tcs)) = obj.get_mut("tool_calls") {
+                    for tc in tcs.iter_mut() {
+                        if let Some(fn_obj) = tc.get_mut("function").and_then(|f| f.as_object_mut()) {
+                            let parsed_args = match fn_obj.get("arguments") {
+                                Some(Value::String(s)) => serde_json::from_str::<Value>(s)
+                                    .ok()
+                                    .filter(|v| v.is_object())
+                                    .unwrap_or_else(|| json!({})),
+                                Some(v) if v.is_object() => v.clone(),
+                                _ => json!({}),
+                            };
+                            fn_obj.insert("arguments".to_string(), parsed_args);
+                        }
+                    }
+                }
+            }
+            clean_msgs.push(m_cloned);
+        }
+
+        // 2. Multi-turn repeated-tool-call loop breaker
+        {
+            let mut last_four: Vec<(String, String)> = Vec::new();
+            for msg in raw_msgs.iter().rev() {
+                if msg.get("role").and_then(|r| r.as_str()) == Some("assistant") {
+                    if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) {
+                        if let Some(tc0) = tcs.first() {
+                            let name = tc0.get("function").and_then(|f| f.get("name")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                            let args = tc0.get("function").and_then(|f| f.get("arguments")).map(|v| v.to_string()).unwrap_or_default();
+                            if !name.is_empty() {
+                                last_four.push((name, args));
+                                if last_four.len() == 4 { break; }
+                            }
+                        }
+                    }
+                }
+            }
+            let exact_dup = last_four.len() >= 2 && last_four[0] == last_four[1];
+            let mut near_dup: Option<(String, usize)> = None;
+            if !exact_dup && last_four.len() >= 3 {
+                let mut counts: std::collections::HashMap<(String, String), usize> = std::collections::HashMap::new();
+                for (n, a) in &last_four {
+                    if n == "write" || n == "edit" { continue; }
+                    let prefix: String = a.chars().take(32).collect();
+                    let c = counts.entry((n.clone(), prefix)).or_insert(0);
+                    *c += 1;
+                    if *c >= 3 {
+                        near_dup = Some((n.clone(), *c));
+                        break;
+                    }
+                }
+            }
+            let last_is_user = raw_msgs.last().and_then(|m| m.get("role")).and_then(|r| r.as_str()) == Some("user");
+            if !last_is_user && exact_dup {
+                println!("[ToolLoopGuard] Repeated tool_call detected: name={}, injected loop-break nudge", last_four[0].0);
+                clean_msgs.push(json!({
+                    "role": "user",
+                    "content": "[System: You already called that exact tool with the same arguments twice and it did not advance the task. Do NOT repeat that tool call — proceed directly to writing the final answer/code.]"
+                }));
+            } else if !last_is_user {
+                if let Some((name, count)) = near_dup {
+                    println!("[ToolLoopGuard] Near-duplicate tool loop detected (count={count}, name={name}), breaking loop");
+                    clean_msgs.push(json!({
+                        "role": "user",
+                        "content": "[System: You already called that tool with nearly identical arguments 3+ times. Stop calling tools now and immediately output the complete final answer/code.]"
+                    }));
+                }
+            }
+        }
+
+        let explicit_effort = req.get("reasoning_effort").and_then(|v| v.as_str());
+        let reasoning_effort = match explicit_effort {
+            Some("low" | "medium" | "high" | "xhigh") => explicit_effort.unwrap(),
+            _ => "low",
+        };
+        let resp_fmt = req.get("response_format");
+
+        if let Ok(tmpl) = env.get_template("chat") {
+            match tmpl.render(minijinja::context!(
+                messages => clean_msgs,
+                tools => tools_arr,
+                add_generation_prompt => true,
+                bos_token => &self.bos_token,
+                reasoning_effort => reasoning_effort,
+                response_format => resp_fmt,
+            )) {
+                Ok(mut rendered) => {
+                    // Zero-overhead direct user reply when no tools and no explicit reasoning requested
+                    if !has_tools && explicit_effort.is_none() && rendered.ends_with("<|start|>assistant") {
+                        rendered.push_str(" to=user<|message|>");
+                    }
+                    return rendered;
+                }
+                Err(err) => {
+                    eprintln!("[MiniJinja] Render error ({err}), using fallback renderer");
+                }
+            }
+        }
+        render_muse_chat_template(req)
+    }
+}
+
 /// Neutralize literal `<|` in caller-supplied text so user/tool file contents containing
 /// `<|eot|>` or `<|start|>` cannot forge Muse-Glimmer special tokens (matches Meta's Jinja `esc()`).
 fn esc_muse(s: &str) -> String {
@@ -1070,19 +1260,24 @@ impl Default for SampleParams {
     }
 }
 
-pub fn serve_openai_live<C, F>(bind_addr: &str, count_tokens_fn: C, generate_stream_fn: F)
-where
+pub fn serve_openai_live<C, F>(
+    bind_addr: &str,
+    jinja_tmpl: Arc<GgufJinjaTemplate>,
+    count_tokens_fn: C,
+    generate_stream_fn: F,
+) where
     C: Fn(&str) -> usize + Send + Sync + 'static,
     F: FnMut(&str, usize, SampleParams, &mut dyn FnMut(&str) -> bool) -> (String, usize, usize, f64) + Send + 'static,
 {
     let listener = TcpListener::bind(bind_addr).expect("bind failed");
-    println!("[glicc-serve] Threaded OpenAI SSE + Tool-Calling server (serde_json, MAX_CTX={MAX_CTX}) on http://{bind_addr}");
+    println!("[glicc-serve] Threaded OpenAI SSE + Tool-Calling server (minijinja + serde_json, MAX_CTX={MAX_CTX}) on http://{bind_addr}");
     let engine_lock = Arc::new(Mutex::new(generate_stream_fn));
     let token_counter = Arc::new(count_tokens_fn);
 
     for stream in listener.incoming().flatten() {
         let lock = Arc::clone(&engine_lock);
         let counter = Arc::clone(&token_counter);
+        let jinja = Arc::clone(&jinja_tmpl);
         thread::spawn(move || {
             let mut stream = stream;
             let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
@@ -1127,7 +1322,7 @@ where
                         "engine": "glicc-rs-cuda",
                         "model": "muse-glimmer-1.5",
                         "gpus": 3,
-                        "features": ["tp3_3gpu", "nccl_allreduce", "dflash2_spec", "v1_completions", "kv_snapshots_8slot", "flash_decoding_splitk", "sm86-int8-mma", "iq4-xs-repacked", "ngram-16k", "live-sse", "tools", "reasoning-stream"]
+                        "features": ["tp3_3gpu", "nccl_allreduce", "dflash2_spec", "minijinja_gguf_template", "v1_completions", "kv_snapshots_8slot_pinned", "flash_decoding_splitk", "sm86-int8-mma", "iq4-xs-repacked", "ngram-16k", "live-sse", "tools", "reasoning-stream"]
                     }),
                 );
                 return;
@@ -1302,7 +1497,7 @@ where
                 vision_embd: None,
                 vision_n_tokens: 0,
             };
-            let mut prompt = render_muse_chat_template(&req_json);
+            let mut prompt = jinja.render(&req_json);
             let mut sse_headers_sent = false;
             if is_stream && prompt.contains("__GLICC_IMG_URL__") {
                 let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
