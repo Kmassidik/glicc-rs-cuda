@@ -4,8 +4,8 @@
 
 | Route | Lane | Timeout | Default `max_tokens` | Recommended Clients |
 | :--- | :--- | :--- | :--- | :--- |
-| `/v1` | **OpenAI SDK Fast Lane** (priority queue) | `300s` | `4096` (if omitted) | `curl`, Python `openai`, Node.js SDK, chatbots |
-| `/agentic/v1` | **Agentic Long Context** (`262K` ctx) | `1800s` | Caller-preserved | `omp` (`oh-my-pi`), `opencode`, multi-turn coding agents |
+| `/v1` | **OpenAI SDK Fast Lane** (priority queue) | `300s` | `4096` (if omitted) | `curl`, Python `openai`, Node.js SDK, `/v1/completions` & `/v1/chat/completions` |
+| `/agentic/v1` | **Agentic Long Context** (`32K` ctx) | `1800s` | Caller-preserved | `omp` (`oh-my-pi`), `opencode`, multi-turn coding agents |
 
 ---
 
@@ -22,8 +22,8 @@ client = OpenAI(
 )
 
 stream = client.chat.completions.create(
-    model="qwen4-35b-a3b",
-    messages=[{"role": "user", "content": "Explain CUDA __dp4a in 3 bullets."}],
+    model="muse-glimmer-1.5",
+    messages=[{"role": "user", "content": "Explain Split-K FlashDecoding in 3 bullets."}],
     stream=True,
 )
 for chunk in stream:
@@ -41,7 +41,7 @@ const client = new OpenAI({
 });
 
 const res = await client.chat.completions.create({
-  model: "qwen4-35b-a3b",
+  model: "muse-glimmer-1.5",
   messages: [{ role: "user", content: "Hello from Node.js!" }],
 });
 console.log(res.choices[0].message.content);
@@ -51,23 +51,11 @@ console.log(res.choices[0].message.content);
 
 ## 2. Agentic Coding Harnesses (`/agentic/v1`)
 
-### `omp` (`~/.omp/agent/models.yml`)
-```yaml
-providers:
-  glicc:
-    baseUrl: "http://127.0.0.1:8081/agentic/v1"
-    api: "openai-completions"
-    apiKey: "${GLICC_API_KEY}"
-    models:
-      - id: "qwen4-35b-a3b"
-        name: "Qwen4-35B-A3B (262K)"
-        contextWindow: 262144
-        maxTokens: 32768
-```
-
-### `opencode` (`opencode.json`)
+### `opencode` (`~/.config/opencode/opencode.jsonc`)
 ```json
 {
+  "$schema": "https://opencode.ai/config.json",
+  "model": "glicc/muse-glimmer-1.5",
   "provider": {
     "glicc": {
       "npm": "@ai-sdk/openai-compatible",
@@ -76,9 +64,11 @@ providers:
         "apiKey": "{env:GLICC_API_KEY}"
       },
       "models": {
-        "qwen4-35b-a3b": {
-          "name": "Qwen4-35B-A3B (262K)",
-          "limit": { "context": 262144, "output": 32768 }
+        "muse-glimmer-1.5": {
+          "name": "Muse-Glimmer-1.5 30B TP=3 (Glicc)",
+          "limit": { "context": 32768, "output": 16384 },
+          "reasoning": true,
+          "tool_call": true
         }
       }
     }
@@ -86,8 +76,24 @@ providers:
 }
 ```
 
+### `omp` (`~/.omp/agent/models.yml`)
+```yaml
+providers:
+  glicc:
+    baseUrl: "http://127.0.0.1:8081/agentic/v1"
+    api: "openai-completions"
+    apiKey: "${GLICC_API_KEY}"
+    models:
+      - id: "muse-glimmer-1.5"
+        name: "Muse-Glimmer-1.5 30B TP=3 (Glicc)"
+        reasoning: true
+        supportsTools: true
+        contextWindow: 32768
+        maxTokens: 32768
+```
+
 ### Agentic Safeguards Built Into `glicc-serve`
-- **Incremental `delta.tool_calls` SSE streaming**: Emits tool headers immediately and streams arguments continuously so reverse proxies never drop long `write` calls.
-- **XML tool-name sanitization**: Automatically repairs minor tag typos (`<fuction=bash>` → `bash`) and validates every tool name against the request's declared `tools` list.
-- **`[ToolLoopGuard]`**: Detects exact `2×` and period-2 `>= 3×` near-duplicate tool loops across the last 4 assistant turns and nudges the model to emit the final answer.
-- **`HTTP 400 context_length_exceeded`**: Returned cleanly when a prompt exceeds `n_ctx` so `omp` / `opencode` automatically compact conversation history.
+- **Native Rust `MiniJinja` GGUF `tokenizer.chat_template`**: Compiles and renders the embedded GGUF Jinja template directly in Rust (`minijinja` + `pycompat`), deserializing string `tool_call.function.arguments` into JSON objects and sanitizing broken empty historical turns.
+- **On-GPU `[MUSE-SELF-GUARD]`**: Intercepts premature `<|eot|>` inside private `to=self` reasoning and transitions cleanly into `to=user` / `to=<tool>`.
+- **8-Slot Pinned Host-RAM KV Snapshots (`42.7 ms` 10K restore)**: Concurrent 3-GPU `cudaHostAllocPortable` DMA protects interactive agent turns from background summary/title jobs (`0.83–1.33s` warm 10K turns).
+- **Incremental `delta.reasoning_content` & `delta.tool_calls` SSE streaming**: Streams thoughts and tool arguments live while `[ToolLoopGuard]` breaks duplicate tool loops.

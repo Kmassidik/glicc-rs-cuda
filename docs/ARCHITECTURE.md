@@ -1,6 +1,16 @@
 # `glicc-rs-cuda` Technical Architecture
 
-## 1. 3-GPU Pipeline Memory Layout (`3× RTX 3060 Ti 8 GB`)
+## 0. v2 Production Engine: `Muse-Glimmer-1.5-30B` (`TP=3` + `DFlash-2` + Rust `MiniJinja`)
+On three independent 8 GB `sm_86` RTX 3060 Ti GPUs (PCIe 3.0, no NVLink/P2P), `Muse-Glimmer-1.5-30B-Uncensored-IQ4_XS` (52 dense layers: 39 `SWA=2048` RoPE layers + 13 `Global=32768` NoPE layers) + 5-layer `Q8_0` `DFlash-2` block-diffusion drafter runs via 3-way Tensor Parallelism (`TP=3`):
+- **Exact 256-weight `IQ4_XS` super-block sharding**: `12 / 10 / 10` Q/Gate/O heads (`6 / 5 / 5` super-blocks), `6656 / 6656 / 6656` SwiGLU FFN shards (`26` super-blocks each), and `67350 / 67350 / 67348` vocab-sharded `Q6_K` LM Head rows (`__byte_perm` register LUT + `mma.sync.aligned.m16n8k32`).
+- **`BF16` Async `NCCL` `AllReduce` & On-Device `DFlash-2` Capture**: Uses `NCCL_BFLOAT16` across all `B >= 2` decode/verify and `B=512` cuBLAS Tensor Core prefill steps, keeps the 5 target-layer hidden states (`[2, 14, 26, 38, 50]`) in GPU 0 VRAM (`ncclBroadcast`), and runs direct SMEM `Q6_K` `__dp4a` LM heads (`5.9×` less GDDR6 traffic).
+- **GQA-Fused Multi-Token Split-K FlashDecoding**: Groups all local Q heads sharing `kv_h` (`12` warps) and `4` batch tokens per thread block across `32` Global / `8` SWA splits (`6×` fewer GDDR6 KV reads, `94.64 tok/s` 5-language coding SSE, `106.87–155.8 tok/s` `/v1/completions`).
+- **8-Slot Pinned Host-RAM KV Snapshot Pool (`42.7 ms` 10K restore)**: `2` immortal system-prompt `<|eot|>` slots + `6` LRU conversation-turn slots in contiguous `cudaHostAllocPortable` slabs stream concurrently across all 3 PCIe DMA engines (`0.83–1.33s` warm 10K OpenCode turns).
+- **Rust `MiniJinja` + True 439,802-Merge Llama-4 BPE + `[MUSE-SELF-GUARD]`**: Executes the GGUF's 17 KB Jinja `tokenizer.chat_template` natively in Rust and guards `to=self` → `to=user`/`to=<tool>` recipient transitions on-GPU.
+
+---
+
+## 1. v1 3-GPU Pipeline Memory Layout (`Qwen4-35B-A3B` `PP=3`)
 `Qwen4-35B-A3B` (40 layers: 30 Gated DeltaNet + 10 GQA, 256 experts with top-8 routing, `blk.40` native MTP head, plus 20B Per-Layer Embeddings in host RAM) is partitioned across three 8 GB `sm_86` GPUs using Pipeline Parallelism (`PP=3`):
 - **GPU 0**: Token embeddings, Layer-1 Engram/PLE projection, Layers `0..13`.
 - **GPU 1**: Layers `14..26`.
