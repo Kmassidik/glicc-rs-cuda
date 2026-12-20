@@ -342,10 +342,10 @@ fn encode_data_url_vision(url: &str) -> Option<(Vec<f32>, usize)> {
     }
     let bin = "/root/Desktop/selfhostllm/engines/glicc-rs-cuda/glicc-vision-enc";
     let mmproj = std::env::var("GLICC_MMPROJ_PATH").unwrap_or_else(|_| {
-        "/root/Desktop/selfhostllm/models/gguf/qwen4-35b-a3b-unsloth/mmproj-BF16.gguf".to_string()
+        "/root/Desktop/selfhostllm/models/gguf/muse-glimmer-1.5-uncensored/mmproj-Muse-Glimmer-1.5-30B-Uncensored-BF16.gguf".to_string()
     });
     let model = std::env::var("GLICC_MODEL_PATH").unwrap_or_else(|_| {
-        "/root/Desktop/selfhostllm/models/gguf/qwen4-35b-a3b-ora/Qwen4-35B-A3B-Ora-3.5bpw-00001-of-00002.gguf".to_string()
+        "/root/Desktop/selfhostllm/models/gguf/muse-glimmer-1.5-uncensored/Muse-Glimmer-1.5-30B-Uncensored-IQ4_XS.gguf".to_string()
     });
     let in_path = "/tmp/glicc_vis_in.img";
     let out_path = "/tmp/glicc_vis_out.bin";
@@ -413,42 +413,113 @@ fn extract_content_text(val: &Value) -> String {
     }
 }
 
-/// Render OpenAI Chat Completions JSON into Qwen4's exact ChatML + native XML tool template.
-fn render_qwen4_chatml(req: &Value) -> String {
+/// Render OpenAI Chat Completions JSON into Muse-Glimmer-1.5's exact native chat + ATEM tool template.
+fn render_muse_chat_template(req: &Value) -> String {
     let mut prompt = String::new();
     let tools = req.get("tools").and_then(|v| v.as_array());
+    let has_tools = tools.map_or(false, |t| !t.is_empty());
     let messages = req.get("messages").and_then(|v| v.as_array());
 
-    // Extract first system message (if any) so we emit a SINGLE <|im_start|>system block
+    // Extract first system/developer message (if any)
     let mut sys_text = String::new();
     let mut start_idx = 0usize;
     if let Some(msgs) = messages {
         if let Some(first) = msgs.first() {
-            if first.get("role").and_then(|v| v.as_str()) == Some("system") {
+            let r = first.get("role").and_then(|v| v.as_str()).unwrap_or("");
+            if r == "system" || r == "developer" {
                 sys_text = extract_content_text(first.get("content").unwrap_or(&Value::Null));
                 start_idx = 1;
             }
         }
     }
 
-    if !sys_text.is_empty() || tools.map_or(false, |t| !t.is_empty()) {
-        prompt.push_str("<|im_start|>system\n");
-        if !sys_text.is_empty() {
-            prompt.push_str(&sys_text);
-        } else {
-            prompt.push_str("You are a helpful AI assistant.");
+    let reasoning_effort = req
+        .get("reasoning_effort")
+        .and_then(|v| v.as_str())
+        .unwrap_or("low");
+    let reasoning_strength = match reasoning_effort {
+        "low" => 8,
+        "medium" => 32,
+        "high" => 256,
+        "xhigh" => 512,
+        _ => 8,
+    };
+
+    prompt.push_str("<|begin_of_text|><|start|>system<|message|>");
+    let mut sys_parts: Vec<String> = vec![
+        "You are an open source large language model trained by Meta Superintelligence Labs".to_string(),
+        "Knowledge cutoff: 2026-02-28.".to_string(),
+    ];
+    if !sys_text.is_empty() {
+        sys_parts.push(sys_text.clone());
+    }
+    if let Some(t_arr) = tools {
+        if !t_arr.is_empty() {
+            let mut td = String::new();
+            td.push_str("In this environment you have access to a set of tools you can use to answer the user's question.\n\n");
+            td.push_str("You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n");
+            td.push_str("<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\n");
+            td.push_str("String and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\n");
+            td.push_str("Here are the functions available in JSONSchema format:\n");
+            td.push_str("// Tool metadata\n{\"name\": \"\", \"description\": \"\"}\n// Function schemas");
+            for t in t_arr {
+                let fn_obj = t.get("function").unwrap_or(t);
+                let fname = fn_obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let fdesc = fn_obj.get("description").and_then(|v| v.as_str()).unwrap_or("");
+                let params = fn_obj.get("parameters").cloned().unwrap_or_else(|| json!({"type": "object", "properties": {}, "additionalProperties": false}));
+                let line = json!({"name": fname, "description": fdesc, "parameters": params});
+                td.push('\n');
+                td.push_str(&serde_json::to_string(&line).unwrap_or_default());
+            }
+            td.push_str("\n\nHere are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n");
+            td.push_str("(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\n");
+            td.push_str("to=example_function_name_1\n\n<atem:function_calls>\n<atem:invoke name=\"example_function_name_1\">\n<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\n");
+            td.push_str("Tool Use Constraints:\nYou can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.");
+            sys_parts.push(td);
         }
-        if let Some(t_arr) = tools {
-            if !t_arr.is_empty() {
-                prompt.push_str("\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n");
-                for t in t_arr {
-                    prompt.push_str(&serde_json::to_string(t).unwrap_or_default());
-                    prompt.push('\n');
+    }
+    if !sys_text.to_ascii_lowercase().contains("reasoning strength:") {
+        sys_parts.push(format!("Reasoning strength: {reasoning_strength}."));
+    }
+    // Valid recipients block (exact Muse-Glimmer format)
+    let mut rec = String::from("Use the appropriate recipient for each message:\n\n");
+    rec.push_str("- \"self\": private reasoning and tool planning.\n");
+    rec.push_str("- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n");
+    let mut valid_list = vec!["\"self\"".to_string(), "\"commentary\"".to_string()];
+    if has_tools {
+        let first_tool = tools
+            .and_then(|a| a.first())
+            .and_then(|t| t.get("function").unwrap_or(t).get("name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("tool");
+        valid_list.push(format!("\"[func_name] (e.g., {first_tool})\""));
+        rec.push_str("- \"tool\" or \"[tool name]\": the name of the tool to call.\n");
+    }
+    valid_list.push("\"user\"".to_string());
+    rec.push_str("- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n");
+    rec.push_str("# Valid recipients: ");
+    rec.push_str(&valid_list.join(", "));
+    rec.push('.');
+    sys_parts.push(rec);
+
+    prompt.push_str(&sys_parts.join("\n\n"));
+    prompt.push_str("<|eot|>");
+
+    // Build tool_call_id -> function name map for role="tool" messages
+    let mut tcid_to_name: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    if let Some(msgs) = messages {
+        for m in msgs {
+            if let Some(tcs) = m.get("tool_calls").and_then(|v| v.as_array()) {
+                for tc in tcs {
+                    if let (Some(id), Some(name)) = (
+                        tc.get("id").and_then(|v| v.as_str()),
+                        tc.get("function").and_then(|f| f.get("name")).and_then(|v| v.as_str()),
+                    ) {
+                        tcid_to_name.insert(id.to_string(), name.to_string());
+                    }
                 }
-                prompt.push_str("</tools>\n\nYou MUST ONLY call functions whose exact case-sensitive name appears in <tools> above.\nFor each function call, wrap it in <tool_call></tool_call> XML tags using this exact format:\n<tool_call>\n<function=EXACT_TOOL_NAME>\n<parameter=PARAM_NAME>\nvalue\n</parameter>\n</function>\n</tool_call>");
             }
         }
-        prompt.push_str("<|im_end|>\n");
     }
 
     if let Some(msgs) = messages {
@@ -457,63 +528,82 @@ fn render_qwen4_chatml(req: &Value) -> String {
             let content = extract_content_text(msg.get("content").unwrap_or(&Value::Null));
             match role {
                 "tool" => {
-                    prompt.push_str("<|im_start|>user\n<tool_response>\n");
+                    let tname = msg
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                        .or_else(|| {
+                            msg.get("tool_call_id")
+                                .and_then(|v| v.as_str())
+                                .and_then(|id| tcid_to_name.get(id).cloned())
+                        })
+                        .unwrap_or_else(|| "tool".to_string());
+                    prompt.push_str("<|start|>tool ");
+                    prompt.push_str(&tname);
+                    prompt.push_str("<|message|><tool_output name=\"");
+                    prompt.push_str(&tname);
+                    prompt.push_str("\">\n");
                     prompt.push_str(&content);
-                    prompt.push_str("\n</tool_response><|im_end|>\n");
+                    prompt.push_str("\n</tool_output><|eot|>");
                 }
                 "assistant" => {
-                    prompt.push_str("<|im_start|>assistant\n");
-                    if !content.is_empty() {
-                        prompt.push_str(&content);
-                    }
-                    // Render previous assistant tool_calls in Qwen4 native XML format!
-                    if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) {
-                        for tc in tcs {
-                            if let Some(func) = tc.get("function") {
-                                let fname = func.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                                let args_raw = func.get("arguments").and_then(|v| v.as_str()).unwrap_or("{}");
-                                if !content.is_empty() {
-                                    prompt.push('\n');
-                                }
-                                prompt.push_str("<tool_call>\n<function=");
-                                prompt.push_str(fname);
-                                prompt.push_str(">\n");
-                                if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(args_raw) {
-                                    for (k, v) in map {
-                                        prompt.push_str("<parameter=");
-                                        prompt.push_str(&k);
-                                        prompt.push_str(">\n");
-                                        match v {
-                                            Value::String(s) => prompt.push_str(&s),
-                                            other => prompt.push_str(&other.to_string()),
-                                        }
-                                        prompt.push_str("\n</parameter>\n");
-                                    }
-                                }
-                                prompt.push_str("</function>\n</tool_call>");
+                    let tcs = msg.get("tool_calls").and_then(|v| v.as_array());
+                    if let Some(tcs) = tcs {
+                        if !tcs.is_empty() {
+                            if !content.is_empty() {
+                                prompt.push_str("<|start|>assistant to=commentary<|message|>");
+                                prompt.push_str(&content);
+                                prompt.push_str("<|eom|>");
                             }
+                            for (i, tc) in tcs.iter().enumerate() {
+                                if let Some(func) = tc.get("function") {
+                                    let fname = func.get("name").and_then(|v| v.as_str()).unwrap_or("tool");
+                                    let args_raw = func.get("arguments").and_then(|v| v.as_str()).unwrap_or("{}");
+                                    prompt.push_str("<|start|>assistant to=");
+                                    prompt.push_str(fname);
+                                    prompt.push_str("<|message|><atem:function_calls>\n<atem:invoke name=\"");
+                                    prompt.push_str(fname);
+                                    prompt.push_str("\">\n");
+                                    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(args_raw) {
+                                        for (k, v) in map {
+                                            prompt.push_str("<atem:parameter name=\"");
+                                            prompt.push_str(&k);
+                                            prompt.push_str("\">");
+                                            match v {
+                                                Value::String(s) => prompt.push_str(&s),
+                                                other => prompt.push_str(&other.to_string()),
+                                            }
+                                            prompt.push_str("</atem:parameter>\n");
+                                        }
+                                    }
+                                    prompt.push_str("</atem:invoke>\n</atem:function_calls>");
+                                    prompt.push_str(if i + 1 == tcs.len() { "<|eot|>" } else { "<|eom|>" });
+                                }
+                            }
+                            continue;
                         }
                     }
-                    prompt.push_str("<|im_end|>\n");
+                    prompt.push_str("<|start|>assistant to=user<|message|>");
+                    prompt.push_str(&content);
+                    prompt.push_str("<|eot|>");
                 }
                 _ => {
-                    prompt.push_str("<|im_start|>");
+                    prompt.push_str("<|start|>");
                     prompt.push_str(role);
-                    prompt.push('\n');
+                    prompt.push_str("<|message|>");
                     prompt.push_str(&content);
-                    prompt.push_str("<|im_end|>\n");
+                    prompt.push_str("<|eot|>");
                 }
             }
         }
     }
 
-    if prompt.is_empty() {
+    if messages.map_or(true, |m| m.is_empty()) {
         let p = req.get("prompt").and_then(|v| v.as_str()).unwrap_or("Hello!");
-        prompt.push_str(&format!("<|im_start|>user\n{p}<|im_end|>\n"));
+        prompt.push_str(&format!("<|start|>user<|message|>{p}<|eot|>"));
     }
 
-    // Multi-turn repeated-tool-call loop breaker: inspect last 4 assistant messages with
-    // tool_calls to catch both exact 2x repeats and period-2 / near-duplicate (>=3x) loops.
+    // Multi-turn repeated-tool-call loop breaker
     if let Some(msgs) = req.get("messages").and_then(|m| m.as_array()) {
         let mut last_four: Vec<(String, String)> = Vec::new();
         for msg in msgs.iter().rev() {
@@ -535,9 +625,7 @@ fn render_qwen4_chatml(req: &Value) -> String {
         if !exact_dup && last_four.len() >= 3 {
             let mut counts: std::collections::HashMap<(String, String), usize> = std::collections::HashMap::new();
             for (n, a) in &last_four {
-                if n == "write" || n == "edit" {
-                    continue;
-                }
+                if n == "write" || n == "edit" { continue; }
                 let prefix: String = a.chars().take(32).collect();
                 let c = counts.entry((n.clone(), prefix)).or_insert(0);
                 *c += 1;
@@ -550,17 +638,64 @@ fn render_qwen4_chatml(req: &Value) -> String {
         let last_is_user = messages.and_then(|v| v.last()).and_then(|m| m.get("role")).and_then(|r| r.as_str()) == Some("user");
         if !last_is_user && exact_dup {
             println!("[ToolLoopGuard] Repeated tool_call detected: name={}, injected loop-break nudge", last_four[0].0);
-            prompt.push_str("<|im_start|>user\n[System: You already called that exact tool with the same arguments twice and it did not advance the task. Do NOT repeat that tool call — proceed directly to writing the final answer/code.]<|im_end|>\n");
+            prompt.push_str("<|start|>user<|message|>[System: You already called that exact tool with the same arguments twice and it did not advance the task. Do NOT repeat that tool call — proceed directly to writing the final answer/code.]<|eot|>");
         } else if !last_is_user {
             if let Some((name, count)) = near_dup {
                 println!("[ToolLoopGuard] Near-duplicate tool loop detected (count={count}, name={name}), breaking loop");
-                prompt.push_str("<|im_start|>user\n[System: You already called that tool with nearly identical arguments 3+ times. Stop calling tools now and immediately output the complete final answer/code.]<|im_end|>\n");
+                prompt.push_str("<|start|>user<|message|>[System: You already called that tool with nearly identical arguments 3+ times. Stop calling tools now and immediately output the complete final answer/code.]<|eot|>");
             }
         }
     }
 
-    prompt.push_str("<|im_start|>assistant\n<think>\n\n</think>\n\n");
+    // Open Muse-Glimmer assistant turn:
+    // - With tools: `<|start|>assistant` so Muse freely routes `to=self` -> `to=<tool>` / `to=user`.
+    // - Without tools: `<|start|>assistant to=user<|message|>` for instant zero-overhead direct answers (even at max_tokens=16).
+    if has_tools {
+        prompt.push_str("<|start|>assistant");
+    } else {
+        prompt.push_str("<|start|>assistant to=user<|message|>");
+    }
     prompt
+}
+
+/// Split Muse-Glimmer's multi-recipient turn (` to=self<|message|>...<|eom|><|start|>assistant to=user<|message|>...`)
+/// into `(user_visible_content, tool_call_payload)`.
+fn parse_muse_turn(raw: &str) -> (String, String) {
+    let mut user_parts: Vec<String> = Vec::new();
+    let mut tool_parts: Vec<String> = Vec::new();
+    for seg in raw.split("<|eom|>") {
+        let seg = seg.trim_start();
+        if seg.is_empty() { continue; }
+        let seg = seg.strip_prefix("<|start|>assistant").unwrap_or(seg).trim_start();
+        if let Some(mpos) = seg.find("<|message|>") {
+            let hdr = seg[..mpos].trim();
+            let body = seg[mpos + 11..].replace("<|eot|>", "").replace("<|end_of_text|>", "");
+            let recipient = hdr.strip_prefix("to=").unwrap_or(hdr).trim();
+            if recipient == "self" {
+                // Private reasoning: do not leak into user content (unless tool call embedded)
+                if body.contains("<atem:function_calls>") || body.contains("<tool_call>") {
+                    tool_parts.push(body);
+                }
+            } else if recipient == "user" || recipient == "commentary" || recipient.is_empty() {
+                if body.contains("<atem:function_calls>") || body.contains("<tool_call>") {
+                    tool_parts.push(body.clone());
+                }
+                user_parts.push(body);
+            } else {
+                // Recipient is a tool name (e.g. to=bash, to=read)
+                tool_parts.push(body);
+            }
+        } else {
+            let cleaned = seg.replace("<|eot|>", "").replace("<|end_of_text|>", "");
+            if !cleaned.is_empty() {
+                if cleaned.contains("<atem:function_calls>") || cleaned.contains("<tool_call>") {
+                    tool_parts.push(cleaned.clone());
+                }
+                user_parts.push(cleaned);
+            }
+        }
+    }
+    (user_parts.join("\n").trim().to_string(), tool_parts.join("\n"))
 }
 
 fn strip_think(text: &str) -> String {
@@ -610,16 +745,112 @@ fn sanitize_tool_name(raw: &str, declared: &[String]) -> Option<String> {
     if let Some(ci) = declared.iter().find(|d| d.to_ascii_lowercase() == sl) {
         return Some(ci.clone());
     }
-    None
+    // Single/two-char typo fallback (e.g. "wetfetch" -> "webfetch", "bsh" -> "bash").
+    let mut best_match: Option<(usize, String)> = None;
+    for d in declared {
+        let dl = d.to_ascii_lowercase();
+        let max_dist = if dl.len() >= 6 { 2 } else { 1 };
+        let dist = edit_distance(&sl, &dl);
+        if dist <= max_dist && best_match.as_ref().map_or(true, |(bd, _)| dist < *bd) {
+            best_match = Some((dist, d.clone()));
+        }
+    }
+    best_match.map(|(_, name)| name)
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    // Optimal String Alignment (Damerau-Levenshtein) so adjacent transpositions like "raed"->"read" = 1.
+    let ab: Vec<char> = a.chars().collect();
+    let bb: Vec<char> = b.chars().collect();
+    let m = ab.len();
+    let n = bb.len();
+    if m == 0 { return n; }
+    if n == 0 { return m; }
+    let mut dp = vec![vec![0usize; n + 1]; m + 1];
+    for i in 0..=m { dp[i][0] = i; }
+    for j in 0..=n { dp[0][j] = j; }
+    for i in 1..=m {
+        for j in 1..=n {
+            let cost = if ab[i - 1] == bb[j - 1] { 0 } else { 1 };
+            let mut v = (dp[i - 1][j] + 1).min(dp[i][j - 1] + 1).min(dp[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && ab[i - 1] == bb[j - 2] && ab[i - 2] == bb[j - 1] {
+                v = v.min(dp[i - 2][j - 2] + 1);
+            }
+            dp[i][j] = v;
+        }
+    }
+    dp[m][n]
+}
+
+fn parse_typed_json_scalar(vtrim: &str) -> Option<Value> {
+    if vtrim.eq_ignore_ascii_case("true") {
+        return Some(Value::Bool(true));
+    }
+    if vtrim.eq_ignore_ascii_case("false") {
+        return Some(Value::Bool(false));
+    }
+    if vtrim.eq_ignore_ascii_case("null") || vtrim == "None" {
+        return Some(Value::Null);
+    }
+    match serde_json::from_str::<Value>(vtrim) {
+        Ok(v) if !matches!(v, Value::String(_)) => Some(v),
+        _ => None,
+    }
+}
+
+/// Extract `(tool_name_lower, param_name)` pairs whose JSON schema type is NOT string
+/// (i.e. integer, number, boolean, array, object) — matching llama.cpp qwen3-coder.cpp.
+fn extract_non_string_params(req_json: &Value) -> std::collections::HashSet<(String, String)> {
+    let mut set = std::collections::HashSet::new();
+    let Some(tools) = req_json.get("tools").and_then(|v| v.as_array()) else {
+        return set;
+    };
+    for t in tools {
+        let Some(f) = t.get("function") else { continue };
+        let Some(fname) = f.get("name").and_then(|v| v.as_str()) else { continue };
+        let fl = fname.to_ascii_lowercase();
+        let Some(props) = f
+            .get("parameters")
+            .and_then(|p| p.get("properties"))
+            .and_then(|p| p.as_object())
+        else {
+            continue;
+        };
+        for (pname, pschema) in props {
+            let is_non_string = match pschema.get("type") {
+                Some(Value::String(ty)) => ty != "string",
+                Some(Value::Array(arr)) => !arr.iter().any(|x| x.as_str() == Some("string")),
+                _ => false,
+            };
+            if is_non_string {
+                set.insert((fl.clone(), pname.clone()));
+            }
+        }
+    }
+    set
+}
+
+/// Strip at most one leading `\r?\n` and one trailing `\r?\n` (preserving code indentation, matching llama.cpp).
+fn strip_single_edge_newlines(s: &str) -> &str {
+    let s = s.strip_prefix("\r\n").or_else(|| s.strip_prefix('\n')).unwrap_or(s);
+    s.strip_suffix("\r\n").or_else(|| s.strip_suffix('\n')).unwrap_or(s)
 }
 
 /// Parse a single `<function=NAME><parameter=KEY>VAL</parameter></function>` XML block.
 fn parse_xml_function(block: &str) -> Option<(String, String)> {
+    parse_xml_function_with_schema(block, &std::collections::HashSet::new())
+}
+
+fn parse_xml_function_with_schema(
+    block: &str,
+    non_string_params: &std::collections::HashSet<(String, String)>,
+) -> Option<(String, String)> {
     let (f_start, f_len) = find_func_tag(block)?;
     let f_after = &block[f_start + f_len..];
     let f_gt = f_after.find('>')?;
     let raw_name = f_after[..f_gt].trim();
     let fn_name = sanitize_tool_name(raw_name, &[])?;
+    let fn_lower = fn_name.to_ascii_lowercase();
     let body = &f_after[f_gt + 1..];
     let body = if let Some(f_end) = body.find("</function>") {
         &body[..f_end]
@@ -633,15 +864,16 @@ fn parse_xml_function(block: &str) -> Option<(String, String)> {
         let Some(p_gt) = p_after.find('>') else { break };
         let p_name = p_after[..p_gt].trim().to_string();
         let v_after = &p_after[p_gt + 1..];
-        let (p_val, next_p) = if let Some(p_end) = v_after.find("</parameter>") {
-            (v_after[..p_end].trim(), &v_after[p_end + 12..])
+        let (raw_val, next_p) = if let Some(p_end) = v_after.find("</parameter>") {
+            (&v_after[..p_end], &v_after[p_end + 12..])
         } else {
-            (v_after.trim(), "")
+            (v_after, "")
         };
-        // Typed JSON value if valid boolean/number/null/object/array, else string
-        let jv = match serde_json::from_str::<Value>(p_val) {
-            Ok(v) if !matches!(v, Value::String(_)) => v,
-            _ => Value::String(p_val.to_string()),
+        let p_val = strip_single_edge_newlines(raw_val);
+        let jv = if non_string_params.is_empty() || non_string_params.contains(&(fn_lower.clone(), p_name.clone())) {
+            parse_typed_json_scalar(p_val.trim()).unwrap_or_else(|| Value::String(p_val.to_string()))
+        } else {
+            Value::String(p_val.to_string())
         };
         params.insert(p_name, jv);
         p_cur = next_p;
@@ -649,12 +881,33 @@ fn parse_xml_function(block: &str) -> Option<(String, String)> {
     Some((fn_name, Value::Object(params).to_string()))
 }
 
-/// Parse ALL Qwen4 `<tool_call>...</tool_call>`, `<tool_use_block>...</tool_use_block>`,
-/// or bare `<function=...>...</function>` blocks.
+/// Parse ALL `<tool_call>...</tool_call>`, `<tool_use_block>...</tool_use_block>`,
+/// Muse `<atem:function_calls>...</atem:function_calls>`, or bare `<function=...>...</function>` blocks.
 fn parse_all_tool_calls(text: &str) -> Vec<(String, String)> {
-    let normalized = text
+    // Normalize Muse-Glimmer's native <atem:function_calls> format into canonical <tool_call> XML
+    let mut normalized = text
         .replace("<tool_use_block>", "<tool_call>")
-        .replace("</tool_use_block>", "</tool_call>");
+        .replace("</tool_use_block>", "</tool_call>")
+        .replace("<atem:function_calls>", "<tool_call>")
+        .replace("</atem:function_calls>", "</tool_call>")
+        .replace("</atem:invoke>", "</function>")
+        .replace("</atem:parameter>", "</parameter>");
+    while let Some(pos) = normalized.find("<atem:invoke name=\"") {
+        let rest = &normalized[pos + 19..];
+        if let Some(q) = rest.find("\">") {
+            let name = rest[..q].to_string();
+            let full_end = pos + 19 + q + 2;
+            normalized.replace_range(pos..full_end, &format!("<function={name}>"));
+        } else { break; }
+    }
+    while let Some(pos) = normalized.find("<atem:parameter name=\"") {
+        let rest = &normalized[pos + 22..];
+        if let Some(q) = rest.find("\">") {
+            let pname = rest[..q].to_string();
+            let full_end = pos + 22 + q + 2;
+            normalized.replace_range(pos..full_end, &format!("<parameter={pname}>"));
+        } else { break; }
+    }
     let mut results = Vec::new();
     let mut rest = normalized.as_str();
     while let Some(s) = rest.find("<tool_call>") {
@@ -725,7 +978,7 @@ fn send_sse_content(stream: &mut std::net::TcpStream, sent_role: &mut bool, text
         &json!({
             "id": "glicc-1",
             "object": "chat.completion.chunk",
-            "model": "qwen4-35b-a3b",
+            "model": "muse-glimmer-1.5",
             "choices": [{"index": 0, "delta": delta, "finish_reason": null}]
         }),
     )
@@ -812,9 +1065,9 @@ where
                     &json!({
                         "status": "ok",
                         "engine": "glicc-rs-cuda",
-                        "model": "qwen4-35b-a3b",
+                        "model": "muse-glimmer-1.5",
                         "gpus": 3,
-                        "features": ["cuda-graphs", "cublas-prefill", "q8-kv-cache", "flash-decoding", "mtp-blk40", "engram", "prefix-cache", "live-sse", "tools", "reasoning-guard", "vision-cpu", "serde-json"]
+                        "features": ["tp3_3gpu", "nccl_allreduce", "dflash2_spec", "v1_completions", "kv_snapshots_8slot", "flash_decoding_splitk", "sm86-int8-mma", "iq4-xs-repacked", "ngram-16k", "live-sse", "tools", "reasoning-stream"]
                     }),
                 );
                 return;
@@ -826,16 +1079,16 @@ where
                     &json!({
                         "object": "list",
                         "data": [{
-                            "id": "qwen4-35b-a3b",
+                            "id": "muse-glimmer-1.5",
                             "object": "model",
                             "owned_by": "glicc-rs-cuda",
                             "meta": {
-                                "ftype": "IQ4_XS - 4.25 bpw",
-                                "n_ctx": MAX_CTX,
-                                "size": 28700000000u64
+                                "ftype": "IQ4_XS + DFlash-2 Q8_0 (TP=3)",
+                                "n_ctx": 32768,
+                                "size": 18000000000u64
                             },
                             "architecture": {
-                                "input_modalities": ["text", "image"]
+                                "input_modalities": ["text"]
                             }
                         }]
                     }),
@@ -862,6 +1115,101 @@ where
             };
 
             let is_stream = req_json.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+
+            // Native OpenAI POST /v1/completions (legacy text completion endpoint)
+            if first_line.starts_with("POST /v1/completions") {
+                let raw_prompt = match req_json.get("prompt") {
+                    Some(Value::String(s)) if !s.is_empty() => s.clone(),
+                    Some(Value::Array(arr)) => arr.first().and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    _ => String::new(),
+                };
+                if raw_prompt.is_empty() {
+                    send_json_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        &json!({"error": {"message": "prompt must be a non-empty string", "type": "invalid_request_error"}}),
+                    );
+                    return;
+                }
+                let max_tok = req_json.get("max_tokens").and_then(|v| v.as_u64()).unwrap_or(256).clamp(1, 8192) as usize;
+                let stop_seqs: Vec<String> = match req_json.get("stop") {
+                    Some(Value::String(s)) => vec![s.clone()],
+                    Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect(),
+                    _ => vec![],
+                };
+                let full_prompt = format!("<|begin_of_text|>{raw_prompt}");
+                let sp = SampleParams::default();
+                let mut eng_guard = lock.lock().unwrap();
+                if is_stream {
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+                    if stream.write_all(hdr.as_bytes()).is_err() { return; }
+                    let mut acc = String::new();
+                    let mut stop_hit = false;
+                    let (_raw, _np, _ng, _tps) = (&mut *eng_guard)(&full_prompt, max_tok, sp, &mut |piece: &str| -> bool {
+                        if piece == "\x00" { return true; }
+                        acc.push_str(piece);
+                        for st in &stop_seqs {
+                            if !st.is_empty() && acc.contains(st.as_str()) {
+                                stop_hit = true;
+                                return false;
+                            }
+                        }
+                        let chunk = json!({
+                            "id": "cmpl-muse-1",
+                            "object": "text_completion",
+                            "created": 1700000000,
+                            "model": "muse-glimmer-1.5",
+                            "choices": [{"text": piece, "index": 0, "logprobs": null, "finish_reason": null}]
+                        });
+                        send_sse_chunk(&mut stream, &chunk)
+                    });
+                    let fin = json!({
+                        "id": "cmpl-muse-1",
+                        "object": "text_completion",
+                        "created": 1700000000,
+                        "model": "muse-glimmer-1.5",
+                        "choices": [{"text": "", "index": 0, "logprobs": null, "finish_reason": if stop_hit { "stop" } else { "length" }}]
+                    });
+                    let _ = send_sse_chunk(&mut stream, &fin);
+                    let _ = stream.write_all(b"data: [DONE]\n\n");
+                    let _ = stream.flush();
+                } else {
+                    let mut acc = String::new();
+                    let mut stop_hit = false;
+                    let (_raw, np, ng, tps) = (&mut *eng_guard)(&full_prompt, max_tok, sp, &mut |piece: &str| -> bool {
+                        if piece == "\x00" { return true; }
+                        acc.push_str(piece);
+                        for st in &stop_seqs {
+                            if !st.is_empty() {
+                                if let Some(idx) = acc.find(st.as_str()) {
+                                    acc.truncate(idx);
+                                    stop_hit = true;
+                                    return false;
+                                }
+                            }
+                        }
+                        true
+                    });
+                    send_json_response(&mut stream, "200 OK", &json!({
+                        "id": "cmpl-muse-1",
+                        "object": "text_completion",
+                        "created": 1700000000,
+                        "model": "muse-glimmer-1.5",
+                        "choices": [{"text": acc, "index": 0, "logprobs": null, "finish_reason": if stop_hit { "stop" } else if ng >= max_tok { "length" } else { "stop" }}],
+                        "usage": {"prompt_tokens": np, "completion_tokens": ng, "total_tokens": np + ng, "tokens_per_second": tps}
+                    }));
+                }
+                return;
+            }
+
+            if req_json.get("messages").and_then(|v| v.as_array()).map_or(true, |a| a.is_empty()) {
+                send_json_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({"error": {"message": "messages must be a non-empty array", "type": "invalid_request_error", "code": "invalid_messages"}}),
+                );
+                return;
+            }
             let max_tok = req_json
                 .get("max_tokens")
                 .or_else(|| req_json.get("max_completion_tokens"))
@@ -880,6 +1228,7 @@ where
                         .collect()
                 })
                 .unwrap_or_default();
+            let non_string_params = extract_non_string_params(&req_json);
             let now_seed = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos() as u64)
@@ -893,7 +1242,7 @@ where
                 vision_embd: None,
                 vision_n_tokens: 0,
             };
-            let mut prompt = render_qwen4_chatml(&req_json);
+            let mut prompt = render_muse_chat_template(&req_json);
             let mut sse_headers_sent = false;
             if is_stream && prompt.contains("__GLICC_IMG_URL__") {
                 let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
@@ -910,7 +1259,7 @@ where
                         "id": "glicc-1",
                         "object": "chat.completion.chunk",
                         "created": created,
-                        "model": "qwen4-35b-a3b",
+                        "model": "muse-glimmer-1.5",
                         "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": null}]
                     }),
                 ) {
@@ -983,7 +1332,7 @@ where
                         "id": "glicc-1",
                         "object": "chat.completion.chunk",
                         "created": created,
-                        "model": "qwen4-35b-a3b",
+                        "model": "muse-glimmer-1.5",
                         "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": null}]
                     }),
                 ) {
@@ -994,7 +1343,7 @@ where
                     &json!({
                         "id": "glicc-1",
                         "object": "chat.completion.chunk",
-                        "model": "qwen4-35b-a3b",
+                        "model": "muse-glimmer-1.5",
                         "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": null}]
                     }),
                 ) {
@@ -1015,7 +1364,7 @@ where
                                 &json!({
                                     "id": "glicc-1",
                                     "object": "chat.completion.chunk",
-                                    "model": "qwen4-35b-a3b",
+                                    "model": "muse-glimmer-1.5",
                                     "choices": [{"index": 0, "delta": {}, "finish_reason": null}]
                                 }),
                             ) {
@@ -1038,12 +1387,21 @@ where
                 let mut sent_tool_hdr = false;
                 let mut stream_pos: usize = 0;
                 let mut in_param = false;
+                let mut in_param_is_json = false;
+                let mut trim_param_lead = false;
                 let mut param_count: usize = 0;
                 let mut streamed_args_started = false;
                 let mut streamed_args_closed = false;
                 let mut streamed_tool_name = String::new();
                 let mut pending = String::new();
                 let mut tool_buf = String::new();
+                // Muse-Glimmer recipient state machine:
+                // 0 = Header (accumulating ` to=<recipient><|message|>`),
+                // 1 = Thinking (`to=self`, streamed live via delta.reasoning_content until `<|eom|>`),
+                // 2 = Content (`to=user` / `to=commentary`, streamed to delta.content)
+                let mut muse_phase: u8 = if has_tools { 0 } else { 2 };
+                let mut hdr_buf = String::new();
+                let mut think_buf = String::new();
                 let mut ttft_ms: f64 = 0.0;
                 let mut last_ev = std::time::Instant::now();
                 const TAG: &str = "<tool_call>";
@@ -1056,7 +1414,7 @@ where
                                 &json!({
                                     "id": "glicc-1",
                                     "object": "chat.completion.chunk",
-                                    "model": "qwen4-35b-a3b",
+                                    "model": "muse-glimmer-1.5",
                                     "choices": [{"index": 0, "delta": {}, "finish_reason": null}]
                                 }),
                             ) {
@@ -1074,6 +1432,107 @@ where
                     if ttft_ms == 0.0 {
                         ttft_ms = t_start.elapsed().as_secs_f64() * 1000.0;
                     }
+                    // Handle Muse-Glimmer recipient framing (` to=self<|message|>...<|eom|><|start|>assistant to=user<|message|>...`)
+                    let mut piece_owned = piece.to_string();
+                    if !in_tool {
+                        if muse_phase == 0 {
+                            hdr_buf.push_str(&piece_owned);
+                            if let Some(mpos) = hdr_buf.find("<|message|>") {
+                                let hdr = hdr_buf[..mpos].trim();
+                                let rest = hdr_buf[mpos + 11..].to_string();
+                                let rec = hdr
+                                    .strip_prefix("<|start|>assistant")
+                                    .unwrap_or(hdr)
+                                    .trim()
+                                    .strip_prefix("to=")
+                                    .unwrap_or(hdr)
+                                    .trim();
+                                if rec == "self" {
+                                    muse_phase = 1;
+                                } else if rec == "user" || rec == "commentary" || rec.is_empty() {
+                                    muse_phase = 2;
+                                } else {
+                                    // Direct tool recipient (e.g. to=bash, to=read)
+                                    in_tool = true;
+                                    muse_phase = 2;
+                                }
+                                hdr_buf.clear();
+                                if rest.is_empty() {
+                                    return true;
+                                }
+                                piece_owned = rest;
+                            } else if hdr_buf.len() > 96 {
+                                // Fallback if model didn't emit <|message|>
+                                muse_phase = 2;
+                                piece_owned = std::mem::take(&mut hdr_buf);
+                            } else {
+                                return true;
+                            }
+                        }
+                        if muse_phase == 1 {
+                            think_buf.push_str(&piece_owned);
+                            if let Some(epos) = think_buf.find("<|eom|>") {
+                                let before = think_buf[..epos].to_string();
+                                let after = think_buf[epos + 7..].to_string();
+                                think_buf.clear();
+                                if !before.is_empty() {
+                                    if !send_sse_chunk(
+                                        &mut stream,
+                                        &json!({
+                                            "id": "glicc-1",
+                                            "object": "chat.completion.chunk",
+                                            "model": "muse-glimmer-1.5",
+                                            "choices": [{"index": 0, "delta": {"reasoning_content": before}, "finish_reason": null}]
+                                        }),
+                                    ) {
+                                        return false;
+                                    }
+                                    last_ev = std::time::Instant::now();
+                                }
+                                muse_phase = 0;
+                                hdr_buf.push_str(&after);
+                            } else {
+                                let mut keep = 0usize;
+                                const EOM_TAG: &str = "<|eom|>";
+                                for k in 1..EOM_TAG.len().min(think_buf.len() + 1) {
+                                    if think_buf.ends_with(&EOM_TAG[..k]) {
+                                        keep = keep.max(k);
+                                    }
+                                }
+                                let flush_len = think_buf.len() - keep;
+                                if flush_len > 0 {
+                                    let chunk_rc = think_buf[..flush_len].to_string();
+                                    think_buf = think_buf[flush_len..].to_string();
+                                    if !send_sse_chunk(
+                                        &mut stream,
+                                        &json!({
+                                            "id": "glicc-1",
+                                            "object": "chat.completion.chunk",
+                                            "model": "muse-glimmer-1.5",
+                                            "choices": [{"index": 0, "delta": {"reasoning_content": chunk_rc}, "finish_reason": null}]
+                                        }),
+                                    ) {
+                                        return false;
+                                    }
+                                    last_ev = std::time::Instant::now();
+                                }
+                            }
+                            return true;
+                        }
+                        // muse_phase == 2 (Content): check for <|eom|> switching to next recipient message
+                        if let Some(epos) = piece_owned.find("<|eom|>") {
+                            let before = &piece_owned[..epos];
+                            if !before.is_empty() {
+                                if !send_sse_content(&mut stream, &mut sent_role, before) {
+                                    return false;
+                                }
+                            }
+                            muse_phase = 0;
+                            hdr_buf.push_str(&piece_owned[epos + 7..]);
+                            return true;
+                        }
+                    }
+                    let piece = piece_owned.as_str();
                     if in_tool {
                         tool_buf.push_str(piece);
                         if last_ev.elapsed() >= std::time::Duration::from_secs(2) {
@@ -1082,7 +1541,7 @@ where
                                 &json!({
                                     "id": "glicc-1",
                                     "object": "chat.completion.chunk",
-                                    "model": "qwen4-35b-a3b",
+                                    "model": "muse-glimmer-1.5",
                                     "choices": [{"index": 0, "delta": {}, "finish_reason": null}]
                                 }),
                             ) {
@@ -1101,7 +1560,7 @@ where
                                             &json!({
                                                 "id": "glicc-1",
                                                 "object": "chat.completion.chunk",
-                                                "model": "qwen4-35b-a3b",
+                                                "model": "muse-glimmer-1.5",
                                                 "choices": [{
                                                     "index": 0,
                                                     "delta": {
@@ -1137,16 +1596,20 @@ where
                                         let pa = &rem[ps + 11..];
                                         if let Some(pgt) = pa.find('>') {
                                             let pname = pa[..pgt].trim();
+                                            let is_json = non_string_params.contains(&(streamed_tool_name.to_ascii_lowercase(), pname.to_string()));
                                             if param_count > 0 { arg_delta.push(','); }
                                             arg_delta.push('"');
                                             arg_delta.push_str(&json_escape_inner(pname));
-                                            arg_delta.push_str("\":\"");
+                                            if is_json {
+                                                arg_delta.push_str("\":");
+                                            } else {
+                                                arg_delta.push_str("\":\"");
+                                            }
                                             param_count += 1;
                                             in_param = true;
+                                            in_param_is_json = is_json;
+                                            trim_param_lead = true;
                                             stream_pos += ps + 11 + pgt + 1;
-                                            if tool_buf[stream_pos..].starts_with('\n') {
-                                                stream_pos += 1;
-                                            }
                                             continue;
                                         }
                                         break;
@@ -1158,14 +1621,39 @@ where
                                         break;
                                     }
                                 } else {
+                                    if trim_param_lead {
+                                        let trimmed = rem.strip_prefix("\r\n").or_else(|| rem.strip_prefix('\n')).unwrap_or(rem);
+                                        let skipped = rem.len() - trimmed.len();
+                                        if skipped > 0 {
+                                            stream_pos += skipped;
+                                            trim_param_lead = false;
+                                            continue;
+                                        }
+                                        if rem.is_empty() || rem == "\r" {
+                                            break;
+                                        }
+                                        trim_param_lead = false;
+                                        continue;
+                                    }
                                     if let Some(pe) = rem.find("</parameter>") {
-                                        let val = rem[..pe].strip_suffix('\n').unwrap_or(&rem[..pe]);
-                                        arg_delta.push_str(&json_escape_inner(val));
-                                        arg_delta.push('"');
+                                        let val = rem[..pe].strip_suffix("\r\n").or_else(|| rem[..pe].strip_suffix('\n')).unwrap_or(&rem[..pe]);
+                                        if in_param_is_json {
+                                            if let Some(v) = parse_typed_json_scalar(val.trim()) {
+                                                arg_delta.push_str(&v.to_string());
+                                            } else {
+                                                arg_delta.push('"');
+                                                arg_delta.push_str(&json_escape_inner(val));
+                                                arg_delta.push('"');
+                                            }
+                                        } else {
+                                            arg_delta.push_str(&json_escape_inner(val));
+                                            arg_delta.push('"');
+                                        }
                                         stream_pos += pe + 12;
                                         in_param = false;
+                                        in_param_is_json = false;
                                         continue;
-                                    } else if rem.len() > 24 {
+                                    } else if !in_param_is_json && rem.len() > 24 {
                                         let mut cut = rem.len() - 16;
                                         while cut > 0 && !rem.is_char_boundary(cut) { cut -= 1; }
                                         if cut > 0 {
@@ -1184,7 +1672,7 @@ where
                                     &json!({
                                         "id": "glicc-1",
                                         "object": "chat.completion.chunk",
-                                        "model": "qwen4-35b-a3b",
+                                        "model": "muse-glimmer-1.5",
                                         "choices": [{
                                             "index": 0,
                                             "delta": { "tool_calls": [{ "index": 0, "function": { "arguments": arg_delta } }] },
@@ -1199,6 +1687,7 @@ where
                             }
                         }
                         if tool_buf.contains("</tool_call>")
+                            || tool_buf.contains("</atem:function_calls>")
                             || tool_buf.contains("</tool_use_block>")
                             || (bare_function && tool_buf.contains("</function>"))
                         {
@@ -1211,14 +1700,14 @@ where
                                 json!({
                                     "id": "glicc-1",
                                     "object": "chat.completion.chunk",
-                                    "model": "qwen4-35b-a3b",
+                                    "model": "muse-glimmer-1.5",
                                     "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": ""}}]}, "finish_reason": null}]
                                 })
                             } else {
                                 json!({
                                     "id": "glicc-1",
                                     "object": "chat.completion.chunk",
-                                    "model": "qwen4-35b-a3b",
+                                    "model": "muse-glimmer-1.5",
                                     "choices": [{"index": 0, "delta": {}, "finish_reason": null}]
                                 })
                             };
@@ -1234,14 +1723,19 @@ where
                         pending.push_str(piece);
                         let found_tag: Option<(usize, bool)> = [
                             (pending.find(TAG), false),
+                            (pending.find("<atem:function_calls>"), false),
+                            (pending.find("<atem:invoke"), false),
                             (pending.find("<tool_use_block>"), false),
                             (pending.find("<function="), true),
+                            (pending.find("<fuction="), true),
+                            (pending.find("<func="), true),
+                            (pending.find("<fn="), true),
                         ]
                         .into_iter()
                         .filter_map(|(pos, is_bare)| pos.map(|p| (p, is_bare)))
                         .min_by_key(|(p, _)| *p);
                         if let Some((pos, is_bare)) = found_tag {
-                            let before = pending[..pos].to_string();
+                            let before = pending[..pos].trim_end_matches('\n').to_string();
                             if !send_sse_content(&mut stream, &mut sent_role, &before) {
                                 return false;
                             }
@@ -1250,6 +1744,7 @@ where
                             in_tool = true;
                             bare_function = is_bare;
                             if tool_buf.contains("</tool_call>")
+                                || tool_buf.contains("</atem:function_calls>")
                                 || tool_buf.contains("</tool_use_block>")
                                 || (bare_function && tool_buf.contains("</function>"))
                             {
@@ -1258,7 +1753,7 @@ where
                             return true;
                         }
                         let mut keep = 0usize;
-                        for tag in [TAG, "<tool_use_block>", "<function="] {
+                        for tag in [TAG, "<atem:function_calls>", "<atem:invoke", "<tool_use_block>", "<function=", "<fuction=", "<func=", "<fn="] {
                             for k in 1..tag.len().min(pending.len() + 1) {
                                 if pending.ends_with(&tag[..k]) {
                                     keep = keep.max(k);
@@ -1295,9 +1790,19 @@ where
                         if in_param {
                             let rem = &tool_buf[stream_pos..];
                             let val = rem.split("</parameter>").next().unwrap_or(rem);
-                            let val = val.strip_suffix('\n').unwrap_or(val);
-                            tail_delta.push_str(&json_escape_inner(val));
-                            tail_delta.push('"');
+                            let val = val.strip_suffix("\r\n").or_else(|| val.strip_suffix('\n')).unwrap_or(val);
+                            if in_param_is_json {
+                                if let Some(v) = parse_typed_json_scalar(val.trim()) {
+                                    tail_delta.push_str(&v.to_string());
+                                } else {
+                                    tail_delta.push('"');
+                                    tail_delta.push_str(&json_escape_inner(val));
+                                    tail_delta.push('"');
+                                }
+                            } else {
+                                tail_delta.push_str(&json_escape_inner(val));
+                                tail_delta.push('"');
+                            }
                         }
                         if !streamed_args_closed {
                             tail_delta.push('}');
@@ -1308,7 +1813,7 @@ where
                                 &json!({
                                     "id": "glicc-1",
                                     "object": "chat.completion.chunk",
-                                    "model": "qwen4-35b-a3b",
+                                    "model": "muse-glimmer-1.5",
                                     "choices": [{
                                         "index": 0,
                                         "delta": { "tool_calls": [{ "index": 0, "function": { "arguments": tail_delta } }] },
@@ -1339,7 +1844,7 @@ where
                                     &json!({
                                         "id": "glicc-1",
                                         "object": "chat.completion.chunk",
-                                        "model": "qwen4-35b-a3b",
+                                        "model": "muse-glimmer-1.5",
                                         "choices": [{
                                             "index": 0,
                                             "delta": { "tool_calls": [tc_obj] },
@@ -1359,7 +1864,7 @@ where
                     &json!({
                         "id": "glicc-1",
                         "object": "chat.completion.chunk",
-                        "model": "qwen4-35b-a3b",
+                        "model": "muse-glimmer-1.5",
                         "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}]
                     }),
                 );
@@ -1368,7 +1873,7 @@ where
                     &json!({
                         "id": "glicc-1",
                         "object": "chat.completion.chunk",
-                        "model": "qwen4-35b-a3b",
+                        "model": "muse-glimmer-1.5",
                         "choices": [],
                         "usage": {
                             "prompt_tokens": n_prompt,
@@ -1394,9 +1899,11 @@ where
                     n_tok,
                     tps
                 );
-                let clean = strip_think(&full);
+                let (muse_content, muse_tool_text) = parse_muse_turn(&full);
+                let clean = strip_think(&muse_content);
                 let calls: Vec<(String, String)> = if has_tools {
-                    parse_all_tool_calls(&clean)
+                    let src = if !muse_tool_text.is_empty() { muse_tool_text.as_str() } else { clean.as_str() };
+                    parse_all_tool_calls(src)
                         .into_iter()
                         .filter_map(|(n, a)| sanitize_tool_name(&n, &declared_tools).map(|ok_n| (ok_n, a)))
                         .collect()
@@ -1419,7 +1926,7 @@ where
                     let tc_arr: Vec<Value> = calls
                         .iter()
                         .enumerate()
-                        .map(|(idx, (fn_name, fn_args))| {
+                        .map(|(_idx, (fn_name, fn_args))| {
                             json!({
                                 "id": next_tool_call_id(),
                                 "type": "function",
@@ -1433,7 +1940,7 @@ where
                         &json!({
                             "id": "glicc-1",
                             "object": "chat.completion",
-                            "model": "qwen4-35b-a3b",
+                            "model": "muse-glimmer-1.5",
                             "choices": [{
                                 "index": 0,
                                 "message": {"role": "assistant", "content": null, "tool_calls": tc_arr},
@@ -1450,7 +1957,7 @@ where
                         &json!({
                             "id": "glicc-1",
                             "object": "chat.completion",
-                            "model": "qwen4-35b-a3b",
+                            "model": "muse-glimmer-1.5",
                             "choices": [{
                                 "index": 0,
                                 "message": {"role": "assistant", "content": clean},

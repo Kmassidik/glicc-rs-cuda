@@ -1,32 +1,37 @@
 # `glicc-rs-cuda`
 
-**Zero-dependency Rust + CUDA (`sm_86`) inference engine for `Qwen4-35B-A3B` with `262K` context, native `blk.40` MTP speculative decoding, and agentic tool calling on 3× 8 GB RTX 3060 Ti GPUs.**
+**Zero-dependency Rust + CUDA (`sm_86`) inference engine for `Muse-Glimmer-1.5-30B` (`TP=3` + `DFlash-2` block-diffusion) and `Qwen4-35B-A3B` (`PP=3` + `blk.40` MTP) on 3× 8 GB RTX 3060 Ti GPUs without NVLink.**
 
-- **262,144-token context** on 24 GB total VRAM via Dynamic Paged `Q4_0`/`Q8_0` KV Cache + zero-copy pinned host RAM spill (`cudaHostAllocMapped`)
-- **Native Ampere (`sm_86`) INT8 Tensor Core prefill** (`mma.sync.aligned.m16n8k32`) directly from quantized weights
-- **Native `blk.40` Multi-Token Prediction (MTP)** speculative decoding with `84–95%` acceptance on code generation
-- **Incremental `delta.tool_calls` SSE streaming** with XML tool-name sanitization and `[ToolLoopGuard]`
-- **2-Route Rust Gateway (`glicc-gateway-rs`)** separating interactive OpenAI SDK traffic (`/v1`) from 1800s long-context agentic sessions (`/agentic/v1`)
-- **Formally verified invariants** in Bend 2.0.37 ([`test.bend`](./test.bend)) + 22-suite automated test harness ([`TEST_SUITE.md`](./TEST_SUITE.md))
-
----
-
-## How the Idea Came About
-
-Serving a frontier 35B Mixture-of-Experts model (`Qwen4-35B-A3B`, 8 of 256 experts active, 30 Gated DeltaNet + 10 GQA layers, 20B offloaded Per-Layer Embeddings) with `262K` context and real multi-turn agentic tool calling on **three second-hand 8 GB RTX 3060 Ti GPUs** (no NVLink, ~5 GB/s host-bounced PCIe) pushed existing engines into painful trade-offs: static KV pre-allocation starved prefill, `fp16` HBM dequantization bottlenecked prompt processing, and single-queue gateways stalled interactive API users behind 15-minute coding-agent turns.
-
-`glicc-rs-cuda` started as a 29.1 GB/s `IQ4_XS` GEMV micro-experiment and grew into a full end-to-end Rust + CUDA engine designed specifically around consumer 8 GB Ampere silicon.
+- **True 3-GPU Tensor Parallelism (`TP=3` + async `NCCL`)** for 30B dense `Muse-Glimmer-1.5-30B-Uncensored-IQ4_XS` (`1,344 GB/s` aggregate GDDR6 bandwidth, zero-conflict `__byte_perm` register LUT, fused `SwiGLU` `mma.sync.aligned.m16n8k32`)
+- **Native 5-Layer `Q8_0` `DFlash-2` Block-Diffusion Speculative Drafter** (`B_draft = 16`, 1-pass Top-16 selector lattice + `16K` N-Gram fast-path, **`80.1–155.8 tok/s`** on code generation)
+- **8-Slot Host-RAM KV Prefix Snapshot Pool (`311–400 ms` 12.7K–20.5K restore)** + **16-Way Split-K FlashDecoding** + **`B=512` cuBLAS Tensor Core Turbo Prefill** — cuts 20K `opencode`/`omp` turns to **`1.31–2.14s`**
+- **True 439,802-merge Llama-4 BPE Tokenizer** + native `<atem:function_calls>` / `<tool_call>` parser + live `delta.reasoning_content` & `delta.tool_calls` SSE streaming
+- **`262K` Dynamic Paged `Q4_0`/`Q8_0` KV + Zero-Copy Pinned Host RAM Spill** for `Qwen4-35B-A3B` (`PP=3` + `blk.40` MTP)
+- **Verified at scale**: **`199/200 (99.5%) PASS`** across **`1,653,525` tokens** ([`tests/test_muse_prod_200.py`](./tests/test_muse_prod_200.py)), machine-checked invariants in Bend 2.0.37 ([`test.bend`](./test.bend)), and 22-suite harness ([`TEST_SUITE.md`](./TEST_SUITE.md))
 
 ---
 
-## Measured Benchmarks (3× RTX 3060 Ti 8 GB, `sm_86`)
+## Measured Benchmarks (3× RTX 3060 Ti 8 GB, `sm_86`, PCIe 3.0, No NVLink)
+
+### v2: `Muse-Glimmer-1.5-30B` (`IQ4_XS` Dense 30B, `TP=3` + `DFlash-2 Q8_0`, `ctx=32768`)
+
+| Workload / Gate | Measured Result | Details |
+| :--- | :--- | :--- |
+| **`/v1/completions` Code & Math** | **`103.6–155.8 tok/s`** | `DFlash-2` (`B=16`) + `16K` N-Gram (`mean_len` up to `6.92`), VRAM `7.50 / 7.24 / 7.24 GiB` |
+| **Live 5-Language Coding SSE (`T183`)** | **`80.1 eff tok/s`** | 16-way Split-K FlashDecoding (`384` blocks across all 38 SMs) |
+| **12.7K–20.5K Host-RAM KV Snapshot Restore** | **`311–400 ms`** | 8-slot pool (2 immortal system-prompt slots + 6 LRU turn slots in 128 GB host RAM) |
+| **20K Warm `opencode` / `omp` Turn (`T101`/`T108`)** | **`1.31–1.34 s`** | Down from `57.9–89.9s` (**43–68× faster**), immune to background summary jobs |
+| **20.5K Live Agentic Tool Call (`T112–T115`)** | **`2.14–2.63 s`** | Native `<atem:function_calls>` → OpenAI `tool_calls` + `delta.reasoning_content` SSE |
+| **200-Test / `1.65M`-Token Endurance Suite** | **`199 / 200 PASS (99.5%)`** | `1,653,525` total tokens (`60/60` 20K endurance turns + `5/5` 20K needles, `0` VRAM drift) |
+
+### v1: `Qwen4-35B-A3B` (35B MoE, `PP=3` + `blk.40` MTP, `ctx=262144`)
 
 | Model / Quant | KV Cache | Startup Free VRAM | Decode Speed | Long Context / Peak |
 | :--- | :--- | :--- | :--- | :--- |
 | **`Ora-3.5bpw`** (`Qwen4-35B-A3B`) | `Q4_0` Dynamic Paged | **8.07 GiB** aggregate (`3.21 / 1.93 / 2.93 GiB`) | **81.46 tok/s** SSE (`1.50–1.66s` cold 1K TTFT) | **0 KV spill at 30K–39K ctx @ `45.51 tok/s`**; **`2.60s`** `2560×1440` Vision OCR |
 | **`AD-IQ4_XS`** (`Qwen4-35B-A3B`) | `Q8_0` Dynamic Paged + Pinned RAM Spill | `401–735 MiB` / GPU | **45–54 tok/s** short; **40.13 tok/s** sustained over `16,385` tok (`1.60s` TTFT) | **30.3K ctx** pinned-RAM spill (`0` `[KV-OOM]`); **59.03 tok/s** 10-user gateway peak (`S13`) |
 
-### Before vs. After (`Ora-3.5bpw` + `Q4_0` KV)
+#### Before vs. After (`Ora-3.5bpw` + `Q4_0` KV)
 
 | Metric | Baseline | Optimized |
 | :--- | :---: | :---: |
@@ -67,23 +72,23 @@ Key subsystems (see [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) for full te
 cargo build --release
 ```
 
-### 2. Run the Engine
+### 2. Run the Engine (`Muse-Glimmer-1.5-30B TP=3` + `DFlash-2`)
 ```bash
-./target/release/glicc-rs-cuda serve \
-  --model /path/to/Qwen4-35B-A3B.gguf \
-  --host 127.0.0.1 \
-  --port 8084
+GLICC_MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-Uncensored-IQ4_XS.gguf \
+GLICC_DFLASH_PATH=/path/to/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf \
+GLICC_MAX_CTX=32768 \
+GLICC_DRAFT_BLOCK=16 \
+./target/release/glicc-rs-cuda --serve
 ```
 
-### 3. Query via OpenAI SDK (`/v1`) or Agentic Harness (`/agentic/v1`)
+### 3. Query via OpenAI SDK (`/v1/chat/completions` & `/v1/completions`) or Agentic Harness (`/agentic/v1`)
 See [`docs/API_AND_AGENTS.md`](./docs/API_AND_AGENTS.md) for `curl`, Python `openai`, Node.js, `omp`, and `opencode` configurations.
 
 ```bash
-curl -s http://127.0.0.1:8084/v1/chat/completions \
+curl -N http://127.0.0.1:8084/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -H "Authorization: Bearer $GLICC_API_KEY" \
   -d '{
-    "model": "qwen4-35b-a3b",
+    "model": "muse-glimmer-1.5",
     "messages": [{"role": "user", "content": "Write a Rust quicksort."}],
     "stream": true
   }'
@@ -91,15 +96,14 @@ curl -s http://127.0.0.1:8084/v1/chat/completions \
 
 ### 4. Run Tests & Formal Proofs
 ```bash
+# 200-test, 1.65M-token Muse-Glimmer-1.5 production E2E & endurance suite
+GLICC_DIRECT_URL="http://127.0.0.1:8084" \
+GLICC_API_KEY="$GLICC_API_KEY" \
+python3 -u tests/test_muse_prod_200.py
+
 # Formal verification (Bend 2.0.37)
 bend test.bend --check-only
 bend test.bend --verdict
-
-# Fast integration suite (S01-S19)
-python3 -u tests/run_suite.py --fast
-
-# Production Release Gate (S22: Live Earth 8K + 12K Turn 1 + 26K/30K KV-Spill Turn 2)
-python3 -u tests/run_suite.py --suite S22
 ```
 
 ---
