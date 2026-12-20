@@ -413,6 +413,16 @@ fn extract_content_text(val: &Value) -> String {
     }
 }
 
+/// Neutralize literal `<|` in caller-supplied text so user/tool file contents containing
+/// `<|eot|>` or `<|start|>` cannot forge Muse-Glimmer special tokens (matches Meta's Jinja `esc()`).
+fn esc_muse(s: &str) -> String {
+    if s.contains("<|") {
+        s.replace("<|", "< |")
+    } else {
+        s.to_string()
+    }
+}
+
 /// Render OpenAI Chat Completions JSON into Muse-Glimmer-1.5's exact native chat + ATEM tool template.
 fn render_muse_chat_template(req: &Value) -> String {
     let mut prompt = String::new();
@@ -451,7 +461,12 @@ fn render_muse_chat_template(req: &Value) -> String {
         "Knowledge cutoff: 2026-02-28.".to_string(),
     ];
     if !sys_text.is_empty() {
-        sys_parts.push(sys_text.clone());
+        let norm_sys = esc_muse(&sys_text)
+            .replace("Reasoning effort", "Reasoning strength")
+            .replace("Reasoning Effort", "Reasoning Strength")
+            .replace("reasoning effort", "reasoning strength")
+            .replace("REASONING EFFORT", "REASONING STRENGTH");
+        sys_parts.push(norm_sys);
     }
     if let Some(t_arr) = tools {
         if !t_arr.is_empty() {
@@ -523,9 +538,36 @@ fn render_muse_chat_template(req: &Value) -> String {
     }
 
     if let Some(msgs) = messages {
-        for msg in msgs.iter().skip(start_idx) {
+        // Pre-filter out broken/aborted empty assistant turns (`content == ""` and no `tool_calls`)
+        // so existing OpenCode sessions with earlier thought-only turns never poison multi-turn history!
+        let clean_msgs: Vec<&Value> = msgs
+            .iter()
+            .skip(start_idx)
+            .filter(|msg| {
+                let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+                if role != "assistant" {
+                    return true;
+                }
+                let has_tc = msg
+                    .get("tool_calls")
+                    .and_then(|v| v.as_array())
+                    .map_or(false, |a| !a.is_empty());
+                if has_tc {
+                    return true;
+                }
+                let c = extract_content_text(msg.get("content").unwrap_or(&Value::Null));
+                !c.trim().is_empty()
+            })
+            .collect();
+
+        for (idx, msg) in clean_msgs.iter().enumerate() {
             let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("user");
             let content = extract_content_text(msg.get("content").unwrap_or(&Value::Null));
+            let next_is_assistant = clean_msgs
+                .get(idx + 1)
+                .and_then(|m| m.get("role"))
+                .and_then(|v| v.as_str())
+                == Some("assistant");
             match role {
                 "tool" => {
                     let tname = msg
@@ -538,23 +580,35 @@ fn render_muse_chat_template(req: &Value) -> String {
                                 .and_then(|id| tcid_to_name.get(id).cloned())
                         })
                         .unwrap_or_else(|| "tool".to_string());
+                    let safe_tname = esc_muse(&tname).replace('\r', " ").replace('\n', " ");
                     prompt.push_str("<|start|>tool ");
-                    prompt.push_str(&tname);
+                    prompt.push_str(&safe_tname);
                     prompt.push_str("<|message|><tool_output name=\"");
-                    prompt.push_str(&tname);
+                    prompt.push_str(&safe_tname);
                     prompt.push_str("\">\n");
-                    prompt.push_str(&content);
+                    prompt.push_str(&esc_muse(&content));
                     prompt.push_str("\n</tool_output><|eot|>");
                 }
                 "assistant" => {
+                    let reasoning = msg
+                        .get("reasoning_content")
+                        .or_else(|| msg.get("reasoning"))
+                        .map(|v| extract_content_text(v))
+                        .unwrap_or_default();
+                    if !reasoning.trim().is_empty() {
+                        prompt.push_str("<|start|>assistant to=self<|message|>");
+                        prompt.push_str(&esc_muse(&reasoning));
+                        prompt.push_str("<|eom|>");
+                    }
                     let tcs = msg.get("tool_calls").and_then(|v| v.as_array());
                     if let Some(tcs) = tcs {
                         if !tcs.is_empty() {
-                            if !content.is_empty() {
+                            if !content.trim().is_empty() {
                                 prompt.push_str("<|start|>assistant to=commentary<|message|>");
-                                prompt.push_str(&content);
+                                prompt.push_str(&esc_muse(&content));
                                 prompt.push_str("<|eom|>");
                             }
+                            let tc_end = if next_is_assistant { "<|eom|>" } else { "<|eot|>" };
                             for (i, tc) in tcs.iter().enumerate() {
                                 if let Some(func) = tc.get("function") {
                                     let fname = func.get("name").and_then(|v| v.as_str()).unwrap_or("tool");
@@ -570,28 +624,28 @@ fn render_muse_chat_template(req: &Value) -> String {
                                             prompt.push_str(&k);
                                             prompt.push_str("\">");
                                             match v {
-                                                Value::String(s) => prompt.push_str(&s),
-                                                other => prompt.push_str(&other.to_string()),
+                                                Value::String(s) => prompt.push_str(&esc_muse(&s)),
+                                                other => prompt.push_str(&esc_muse(&other.to_string())),
                                             }
                                             prompt.push_str("</atem:parameter>\n");
                                         }
                                     }
                                     prompt.push_str("</atem:invoke>\n</atem:function_calls>");
-                                    prompt.push_str(if i + 1 == tcs.len() { "<|eot|>" } else { "<|eom|>" });
+                                    prompt.push_str(if i + 1 == tcs.len() { tc_end } else { "<|eom|>" });
                                 }
                             }
                             continue;
                         }
                     }
                     prompt.push_str("<|start|>assistant to=user<|message|>");
-                    prompt.push_str(&content);
-                    prompt.push_str("<|eot|>");
+                    prompt.push_str(&esc_muse(&content));
+                    prompt.push_str(if next_is_assistant { "<|eom|>" } else { "<|eot|>" });
                 }
                 _ => {
                     prompt.push_str("<|start|>");
                     prompt.push_str(role);
                     prompt.push_str("<|message|>");
-                    prompt.push_str(&content);
+                    prompt.push_str(&esc_muse(&content));
                     prompt.push_str("<|eot|>");
                 }
             }
@@ -673,17 +727,23 @@ fn parse_muse_turn(raw: &str) -> (String, String) {
             let recipient = hdr.strip_prefix("to=").unwrap_or(hdr).trim();
             if recipient == "self" {
                 // Private reasoning: do not leak into user content (unless tool call embedded)
-                if body.contains("<atem:function_calls>") || body.contains("<tool_call>") {
+                if body.contains("<atem:function_calls>") || body.contains("<atem:invoke") || body.contains("<tool_call>") {
                     tool_parts.push(body);
                 }
             } else if recipient == "user" || recipient == "commentary" || recipient.is_empty() {
-                if body.contains("<atem:function_calls>") || body.contains("<tool_call>") {
+                if body.contains("<atem:function_calls>") || body.contains("<atem:invoke") || body.contains("<tool_call>") {
                     tool_parts.push(body.clone());
                 }
                 user_parts.push(body);
-            } else {
+            } else if body.contains("<atem:function_calls>")
+                || body.contains("<atem:invoke")
+                || body.contains("<tool_call>")
+                || body.contains("<function=")
+            {
                 // Recipient is a tool name (e.g. to=bash, to=read)
                 tool_parts.push(body);
+            } else {
+                user_parts.push(body);
             }
         } else {
             let cleaned = seg.replace("<|eot|>", "").replace("<|end_of_text|>", "");
@@ -1440,20 +1500,24 @@ where
                             if let Some(mpos) = hdr_buf.find("<|message|>") {
                                 let hdr = hdr_buf[..mpos].trim();
                                 let rest = hdr_buf[mpos + 11..].to_string();
-                                let rec = hdr
+                                let after_role = hdr
                                     .strip_prefix("<|start|>assistant")
                                     .unwrap_or(hdr)
-                                    .trim()
+                                    .trim();
+                                let rec = after_role
                                     .strip_prefix("to=")
-                                    .unwrap_or(hdr)
+                                    .unwrap_or(after_role)
                                     .trim();
                                 if rec == "self" {
                                     muse_phase = 1;
-                                } else if rec == "user" || rec == "commentary" || rec.is_empty() {
+                                } else if has_tools
+                                    && (rec == "tool" || sanitize_tool_name(rec, &declared_tools).is_some())
+                                {
+                                    // Direct declared tool recipient (e.g. to=bash, to=shell, to=read)
+                                    in_tool = true;
                                     muse_phase = 2;
                                 } else {
-                                    // Direct tool recipient (e.g. to=bash, to=read)
-                                    in_tool = true;
+                                    // to=user, to=commentary, empty, or non-tool header -> visible content
                                     muse_phase = 2;
                                 }
                                 hdr_buf.clear();
@@ -1772,6 +1836,20 @@ where
                 };
 
                 let (_full, n_prompt, n_tok, tps) = (gen_fn)(&prompt, max_tok, sp, &mut on_piece);
+                if !think_buf.is_empty() {
+                    let tail_rc = think_buf.replace("<|eom|>", "");
+                    if !tail_rc.is_empty() {
+                        let _ = send_sse_chunk(
+                            &mut stream,
+                            &json!({
+                                "id": "glicc-1",
+                                "object": "chat.completion.chunk",
+                                "model": "muse-glimmer-1.5",
+                                "choices": [{"index": 0, "delta": {"reasoning_content": tail_rc}, "finish_reason": null}]
+                            }),
+                        );
+                    }
+                }
                 if !pending.is_empty() {
                     let _ = send_sse_content(&mut stream, &mut sent_role, &pending);
                 }

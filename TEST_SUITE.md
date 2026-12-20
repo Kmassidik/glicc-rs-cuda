@@ -251,15 +251,15 @@ Static type-and-proof verification using Bend 2 (`bend test.bend --check-only` a
 
 ```bash
 # 1. Static Formal Verification (zero runtime execution)
-bend /Users/mac/Desktop/selfhostllm/lab/packages/glicc-rs-cuda/test.bend --check-only
-bend /Users/mac/Desktop/selfhostllm/lab/packages/glicc-rs-cuda/test.bend --verdict
+bend test.bend --check-only
+bend test.bend --verdict
 
 # 2. Fast Live Integration Suite (S01-S19 fast ladder, up to 12.5K omp Turn 1)
-python3 -u /Users/mac/Desktop/selfhostllm/lab/packages/glicc-rs-cuda/tests/run_suite.py --fast
+python3 -u tests/run_suite.py --fast
 
 # 3. Production Release Gate (S22: Live Earth 8K + 12K Turn 1 + 26K/30K KV-Spill Turn 2)
-python3 -u /Users/mac/Desktop/selfhostllm/lab/packages/glicc-rs-cuda/tests/run_suite.py --suite S22
+python3 -u tests/run_suite.py --suite S22
 
 # 4. Full Release Gate Suite (adds 32K haystack, 2048-tok HTML node check, Test-prompt1/2 omp, S21, S22)
-python3 -u /Users/mac/Desktop/selfhostllm/lab/packages/glicc-rs-cuda/tests/run_suite.py --full
+python3 -u tests/run_suite.py --full
 ```

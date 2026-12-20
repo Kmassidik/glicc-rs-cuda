@@ -2784,9 +2784,78 @@ extern "C" int muse_tp3_generate_ffi(
                 n_prompt - lcp, lcp, n_prompt, pf_sec, (pf_sec > 0 ? (n_prompt - lcp) / pf_sec : 0.0));
     }
 
-    auto emit = [&](int tok) -> bool {
-        if (tok == 200001 || tok == 200008) return false; // EOS / EOT (keep 200007 <|eom|> for multi-recipient turns)
+    // Muse-Glimmer multi-recipient decode state machine:
+    // 1. Intercepts premature `<|eot|>` (200008) / `<|end_of_text|>` (200001) emitted inside `to=self`
+    //    (before any `to=user` or `to=<tool>` message) and cleanly injects `<|eom|><|start|>assistant to`
+    //    so OpenCode/OMP never ends a turn with `+Thought` and zero visible output.
+    // 2. Caps runaway `to=self` overthinking (~72-96 tokens) and transitions to `to=<tool>` / `to=user`.
+    // 3. Keeps GPU KV slots, DFlash-2 KV slots, and `cached_prompt` 100% aligned on early stops/transitions.
+    static constexpr int TOK_EOS       = 200001; // <|end_of_text|>
+    static constexpr int TOK_EOM       = 200007; // <|eom|>
+    static constexpr int TOK_EOT       = 200008; // <|eot|>
+    static constexpr int TOK_START     = 200022; // <|start|>
+    static constexpr int TOK_MSG       = 200023; // <|message|>
+    static constexpr int TOK_ASSISTANT = 140680; // assistant
+    static constexpr int TOK_SP_TO     = 328;    // " to"
+    static constexpr int TOK_EQ_SELF   = 19669;  // "=self"
+    static constexpr int TOK_SELF      = 2540;   // "self"
+    static constexpr int TOK_EQ_USER   = 76976;  // "=user"
+    static constexpr int TOK_USER      = 1556;   // "user"
+    static constexpr int TOK_PERIOD    = 26;     // "."
+
+    // gen_phase: 0 = recipient header (`<|start|>assistant ... <|message|>`),
+    //            1 = inside `to=self<|message|>` private reasoning,
+    //            2 = inside visible/tool body (`to=user`, `to=commentary`, `to=<tool>`, or raw completion)
+    int gen_phase = 2;
+    if (n_prompt >= 2 && prompt_tokens[n_prompt - 2] == TOK_START && prompt_tokens[n_prompt - 1] == TOK_ASSISTANT) {
+        gen_phase = 0;
+    } else if (n_prompt >= 3 && prompt_tokens[n_prompt - 1] == TOK_MSG &&
+               (prompt_tokens[n_prompt - 2] == TOK_EQ_SELF || prompt_tokens[n_prompt - 2] == TOK_SELF)) {
+        gen_phase = 1;
+    }
+    bool hdr_is_self = false;
+    bool has_non_self = (gen_phase == 2);
+    bool forced_self_exit = false;
+    int  self_toks = 0;
+    int  hdr_toks = 0;
+
+    auto observe_tok = [&](int tok) {
+        if (gen_phase == 0) {
+            hdr_toks++;
+            if (tok == TOK_EQ_SELF || tok == TOK_SELF) {
+                hdr_is_self = true;
+            } else if (tok == TOK_MSG) {
+                gen_phase = hdr_is_self ? 1 : 2;
+                if (gen_phase == 1) self_toks = 0;
+                hdr_is_self = false;
+                hdr_toks = 0;
+            } else if (hdr_toks > 16) {
+                gen_phase = 2;
+                hdr_is_self = false;
+                hdr_toks = 0;
+            }
+        } else if (gen_phase == 1) {
+            if (tok == TOK_EOM) {
+                gen_phase = 0;
+                hdr_is_self = false;
+                hdr_toks = 0;
+            } else {
+                self_toks++;
+            }
+        } else {
+            if (tok == TOK_EOM) {
+                gen_phase = 0;
+                hdr_is_self = false;
+                hdr_toks = 0;
+            } else {
+                has_non_self = true;
+            }
+        }
+    };
+
+    auto emit_raw = [&](int tok) -> bool {
         history.push_back(tok);
+        observe_tok(tok);
         if (cb && cb(tok, cb_user) == 0) return false;
         return true;
     };
@@ -2796,10 +2865,79 @@ extern "C" int muse_tp3_generate_ffi(
     int ngram_hits = 0;
     auto t0 = std::chrono::high_resolution_clock::now();
 
-    if (max_gen > 0) {
-        if (emit(last_tok)) {
+    // Precondition: history.size() == pos, with KV [0..pos-1] & DFlash [0..pos-1] committed.
+    // Postcondition on true: history.size() == pos + 1 and cur_tok_out == history[pos].
+    auto force_exit_self = [&](int& cur_tok_out, const char* reason) -> bool {
+        if (forced_self_exit || pos + 8 >= eng->max_ctx) return false;
+        forced_self_exit = true;
+        fprintf(stderr, "[MUSE-SELF-GUARD] Intercepted %s in to=self (self_toks=%d, pos=%d) -> forcing recipient transition\n",
+                reason, self_toks, pos);
+        const int inj[4] = {TOK_EOM, TOK_START, TOK_ASSISTANT, TOK_SP_TO};
+        for (int m = 0; m < 4; m++) {
+            if (n_gen >= max_gen || !emit_raw(inj[m])) return false;
             n_gen++;
-            int cur_tok = last_tok;
+        }
+        int tmp_out[16];
+        muse_tp3_forward(eng, inj, 4, pos, true, tmp_out);
+        n_steps++;
+        if (df) dflash2_tp3_inject(df, 4, pos);
+        pos += 4;
+        eng->cur_pos = pos;
+
+        int next_tok = tmp_out[3];
+        if (next_tok == TOK_EQ_SELF || next_tok == TOK_SELF ||
+            next_tok == TOK_EOT || next_tok == TOK_EOS || next_tok == TOK_EOM) {
+            if (n_gen >= max_gen || !emit_raw(TOK_EQ_USER)) return false;
+            n_gen++;
+            int u_in[1] = {TOK_EQ_USER};
+            muse_tp3_forward(eng, u_in, 1, pos, false, tmp_out);
+            n_steps++;
+            if (df) dflash2_tp3_inject(df, 1, pos);
+            pos += 1;
+            eng->cur_pos = pos;
+
+            if (n_gen >= max_gen || !emit_raw(TOK_MSG)) return false;
+            n_gen++;
+            cur_tok_out = TOK_MSG;
+            return true;
+        }
+        if (n_gen >= max_gen || !emit_raw(next_tok)) return false;
+        n_gen++;
+        cur_tok_out = next_tok;
+        return true;
+    };
+
+    if (max_gen > 0) {
+        int cur_tok = 0;
+        bool run_decode = false;
+        if (last_tok == TOK_EOS || last_tok == TOK_EOT) {
+            if (gen_phase == 1 && !forced_self_exit) {
+                run_decode = force_exit_self(cur_tok, "premature EOT at tok 0");
+            } else if (gen_phase == 0 && !forced_self_exit && !has_non_self && pos + 4 < eng->max_ctx) {
+                forced_self_exit = true;
+                const int u_hdr[2] = {TOK_SP_TO, TOK_EQ_USER};
+                if (emit_raw(u_hdr[0]) && (++n_gen < max_gen) && emit_raw(u_hdr[1])) {
+                    n_gen++;
+                    int tmp_out[16];
+                    muse_tp3_forward(eng, u_hdr, 2, pos, false, tmp_out);
+                    n_steps++;
+                    if (df) dflash2_tp3_inject(df, 2, pos);
+                    pos += 2;
+                    eng->cur_pos = pos;
+                    if (n_gen < max_gen && emit_raw(TOK_MSG)) {
+                        n_gen++;
+                        cur_tok = TOK_MSG;
+                        run_decode = true;
+                    }
+                }
+            }
+        } else if (emit_raw(last_tok)) {
+            n_gen++;
+            cur_tok = last_tok;
+            run_decode = true;
+        }
+
+        if (run_decode) {
             while (n_gen < max_gen && pos + draft_block < eng->max_ctx) {
                 int verify_in[16];
                 verify_in[0] = cur_tok;
@@ -2822,22 +2960,94 @@ extern "C" int muse_tp3_generate_ffi(
                 while (accepted < n_draft && out_toks[accepted] == verify_in[accepted + 1]) accepted++;
                 int n_commit = accepted + 1;
 
-                if (df) dflash2_tp3_inject(df, n_commit, pos);
-                pos += n_commit;
-
                 bool cont = true;
-                for (int k = 0; k < n_commit && n_gen < max_gen; k++) {
+                bool special_transition = false;
+                for (int k = 0; k < n_commit; k++) {
+                    if (n_gen >= max_gen) {
+                        if (df) dflash2_tp3_inject(df, k + 1, pos);
+                        pos += k + 1;
+                        eng->cur_pos = pos;
+                        cont = false;
+                        special_transition = true;
+                        break;
+                    }
                     int tok = out_toks[k];
-                    if (!emit(tok)) { cont = false; break; }
+
+                    // Prevent a second `to=self` header right after we already force-exited `to=self`
+                    if (forced_self_exit && gen_phase == 0 && (tok == TOK_SELF || tok == TOK_EQ_SELF)) {
+                        if (df) dflash2_tp3_inject(df, k + 1, pos);
+                        pos += k + 1;
+                        eng->cur_pos = pos;
+                        int rep = (tok == TOK_SELF) ? TOK_USER : TOK_EQ_USER;
+                        if (!emit_raw(rep)) { cont = false; }
+                        else { n_gen++; cur_tok = rep; }
+                        special_transition = true;
+                        break;
+                    }
+
+                    if (tok == TOK_EOS || tok == TOK_EOT) {
+                        if (!forced_self_exit && (gen_phase == 1 || (gen_phase == 0 && !has_non_self && hdr_is_self))) {
+                            if (df) dflash2_tp3_inject(df, k + 1, pos);
+                            pos += k + 1;
+                            eng->cur_pos = pos;
+                            if (!force_exit_self(cur_tok, "premature EOT")) { cont = false; }
+                            special_transition = true;
+                            break;
+                        }
+                        // Normal EOS / EOT termination: commit exact `k + 1` verified KV slots
+                        if (df) dflash2_tp3_inject(df, k + 1, pos);
+                        pos += k + 1;
+                        eng->cur_pos = pos;
+                        cont = false;
+                        special_transition = true;
+                        break;
+                    }
+
+                    if (!emit_raw(tok)) {
+                        if (df) dflash2_tp3_inject(df, k + 1, pos);
+                        pos += k + 1;
+                        eng->cur_pos = pos;
+                        cont = false;
+                        special_transition = true;
+                        break;
+                    }
                     n_gen++;
                     cur_tok = tok;
+
+                    // Cap runaway `to=self` thinking at ~72-96 tokens so OpenCode never stalls 12s+ in `+Thought`
+                    if (gen_phase == 1 && !forced_self_exit &&
+                        ((self_toks >= 72 && tok == TOK_PERIOD) || self_toks >= 96)) {
+                        int already_in_kv = (k < accepted) ? (k + 2) : (k + 1);
+                        if (df) dflash2_tp3_inject(df, already_in_kv, pos);
+                        pos += already_in_kv;
+                        eng->cur_pos = pos;
+                        if (k == accepted) {
+                            int one[1] = {tok};
+                            int dummy[4];
+                            muse_tp3_forward(eng, one, 1, pos, false, dummy);
+                            n_steps++;
+                            if (df) dflash2_tp3_inject(df, 1, pos);
+                            pos += 1;
+                            eng->cur_pos = pos;
+                        }
+                        if (!force_exit_self(cur_tok, "thinking budget")) { cont = false; }
+                        special_transition = true;
+                        break;
+                    }
+                }
+
+                if (!special_transition) {
+                    if (df) dflash2_tp3_inject(df, n_commit, pos);
+                    pos += n_commit;
+                    eng->cur_pos = pos;
                 }
                 if (!cont) break;
             }
         }
     }
 
-    h->cached_prompt = history;
+    int cached_len = std::min((int)history.size(), pos);
+    h->cached_prompt.assign(history.begin(), history.begin() + cached_len);
     auto t1 = std::chrono::high_resolution_clock::now();
     double sec = std::chrono::duration<double>(t1 - t0).count();
     double tps = (sec > 0.0) ? ((double)n_gen / sec) : 0.0;

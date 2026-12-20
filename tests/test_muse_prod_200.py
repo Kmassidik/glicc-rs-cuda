@@ -566,7 +566,7 @@ def t109_new_chat_yo():
     assert st == 200 and done
     text = "".join(c["choices"][0].get("delta", {}).get("content") or "" for c in chunks if c.get("choices"))
     rc = "".join(c["choices"][0].get("delta", {}).get("reasoning_content") or "" for c in chunks if c.get("choices"))
-    assert len(text.strip()) > 0 or len(rc.strip()) > 0, "empty yo reply"
+    assert len(text.strip()) > 0, f"empty visible yo reply (rc={rc!r})"
     assert dt < 8.5, f"New chat 'yo' too slow: dt={dt:.2f}s"
     return f"NEW CHAT 'yo' dt={dt:.2f}s rc_len={len(rc)} ans={text.strip()[:30]!r}"
 

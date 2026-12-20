@@ -8,11 +8,12 @@ import argparse, base64, concurrent.futures, json, os, re, socket, struct, subpr
 from datetime import datetime
 from pathlib import Path
 
-DIRECT_URL = os.environ.get("GLICC_DIRECT_URL", "http://100.122.45.32:8084")
-GATEWAY_URL = os.environ.get("GLICC_GATEWAY_URL", "https://dalang-z9pe-d8-ws.tailed0f24.ts.net")
+DIRECT_URL = os.environ.get("GLICC_DIRECT_URL", "http://127.0.0.1:8084")
+GATEWAY_URL = os.environ.get("GLICC_GATEWAY_URL", "http://127.0.0.1:8081")
 DASHBOARD_URL = os.environ.get("GLICC_DASHBOARD_URL", "https://llminferences.glicc.id")
 API_KEY = os.environ.get("GLICC_API_KEY", "")
-SSH_HOST = os.environ.get("GLICC_SSH_HOST", "root@100.122.45.32")
+SSH_HOST = os.environ.get("GLICC_SSH_HOST", "localhost")
+OMP_BIN = os.environ.get("OMP_BIN", "omp")
 ROOT_DIR = Path(__file__).resolve().parent.parent
 REPO_ROOT = ROOT_DIR.parent.parent.parent
 
@@ -489,7 +490,7 @@ def run_s15(fast=False):
     if marker.exists():
         marker.unlink()
     t0 = time.time()
-    p = subprocess.run(["/Users/mac/.local/bin/omp", "--profile=glicc", "-p", "--no-session", "Use your bash tool to run 'echo S15_OK > marker.txt' and reply with S15_OK"], cwd=str(workdir), capture_output=True, text=True, timeout=240)
+    p = subprocess.run([OMP_BIN, "--profile=glicc", "-p", "--no-session", "Use your bash tool to run 'echo S15_OK > marker.txt' and reply with S15_OK"], cwd=str(workdir), capture_output=True, text=True, timeout=240)
     file_ok = marker.exists() and "S15_OK" in marker.read_text(errors="replace")
     record("S15", "S15.001", "Small omp bash tool-call E2E", p.returncode == 0 and file_ok, f"rc={p.returncode} file_ok={file_ok} dt={time.time()-t0:.1f}s")
 
@@ -503,7 +504,7 @@ def run_s15(fast=False):
             wdir.mkdir(parents=True, exist_ok=True)
             t1 = time.time()
             try:
-                proc = subprocess.run(["/Users/mac/.local/bin/omp", "--profile=glicc", "-p", "--no-session", pfile.read_text()], cwd=str(wdir), capture_output=True, text=True, timeout=900)
+                proc = subprocess.run([OMP_BIN, "--profile=glicc", "-p", "--no-session", pfile.read_text()], cwd=str(wdir), capture_output=True, text=True, timeout=900)
                 idx_html = wdir / "index.html"
                 html = idx_html.read_text(errors="replace") if idx_html.exists() else proc.stdout
                 lines_cnt = len(html.splitlines())
